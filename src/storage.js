@@ -146,15 +146,58 @@ function resetConfigDir() {
     console.log('Config directory initialized with defaults');
 }
 
-// Initialize storage - call this on app startup
+// Non-destructively initialize configuration and storage
 function initializeStorage() {
-    if (needsReset()) {
-        resetConfigDir();
+    const configDir = getConfigDir();
+    const historyDir = getHistoryDir();
+
+    // Ensure directory structure exists
+    if (!fs.existsSync(configDir)) {
+        fs.mkdirSync(configDir, { recursive: true });
+    }
+    if (!fs.existsSync(historyDir)) {
+        fs.mkdirSync(historyDir, { recursive: true });
+    }
+
+    // Ensure config.json exists with current schema version without destroying user settings
+    const configPath = getConfigPath();
+    if (!fs.existsSync(configPath)) {
+        writeJsonFile(configPath, DEFAULT_CONFIG);
     } else {
-        // Ensure history directory exists
-        const historyDir = getHistoryDir();
-        if (!fs.existsSync(historyDir)) {
-            fs.mkdirSync(historyDir, { recursive: true });
+        try {
+            const existingConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+            if (!existingConfig.configVersion || existingConfig.configVersion !== CONFIG_VERSION) {
+                writeJsonFile(configPath, { ...DEFAULT_CONFIG, ...existingConfig, configVersion: CONFIG_VERSION });
+            }
+        } catch (e) {
+            console.warn('config.json was corrupt, backing up and creating fresh config:', e.message);
+            try {
+                fs.copyFileSync(configPath, configPath + '.corrupt.' + Date.now());
+            } catch (_) {}
+            writeJsonFile(configPath, DEFAULT_CONFIG);
+        }
+    }
+
+    // Ensure credentials.json exists; NEVER overwrite existing user credentials on startup
+    const credentialsPath = getCredentialsPath();
+    if (!fs.existsSync(credentialsPath)) {
+        writeJsonFile(credentialsPath, DEFAULT_CREDENTIALS);
+    }
+
+    // Ensure preferences.json exists with defaults merged into any existing user preferences
+    const preferencesPath = getPreferencesPath();
+    if (!fs.existsSync(preferencesPath)) {
+        writeJsonFile(preferencesPath, DEFAULT_PREFERENCES);
+    } else {
+        try {
+            const existingPrefs = JSON.parse(fs.readFileSync(preferencesPath, 'utf8'));
+            writeJsonFile(preferencesPath, { ...DEFAULT_PREFERENCES, ...existingPrefs });
+        } catch (e) {
+            console.warn('preferences.json was corrupt, backing up and creating fresh preferences:', e.message);
+            try {
+                fs.copyFileSync(preferencesPath, preferencesPath + '.corrupt.' + Date.now());
+            } catch (_) {}
+            writeJsonFile(preferencesPath, DEFAULT_PREFERENCES);
         }
     }
 }

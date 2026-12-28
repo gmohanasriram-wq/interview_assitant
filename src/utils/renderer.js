@@ -19,8 +19,8 @@ let currentImageQuality = 'medium'; // Store current image quality for manual sc
 let isPushToTalk = false; // Push-to-talk state
 let isCapturingScreenshot = false; // Guard against rapid concurrent capture dispatches
 
-const isLinux = window.electronAPI ? window.electronAPI.isLinux : false;
-const isMacOS = window.electronAPI ? window.electronAPI.isMacOS : false;
+const isLinux = typeof window !== 'undefined' && window.electronAPI ? window.electronAPI.isLinux : false;
+const isMacOS = typeof window !== 'undefined' && window.electronAPI ? window.electronAPI.isMacOS : false;
 
 // ============ STORAGE API ============
 // Wrapper for IPC-based storage access
@@ -121,7 +121,9 @@ async function loadPreferencesCache() {
 }
 
 // Initialize preferences cache
-loadPreferencesCache();
+if (typeof window !== 'undefined' && window.electronAPI) {
+    loadPreferencesCache();
+}
 
 function convertFloat32ToInt16(float32Array) {
     const int16Array = new Int16Array(float32Array.length);
@@ -193,10 +195,12 @@ async function initializeCloud(profile = 'interview') {
 }
 
 // Listen for status updates
-window.electronAPI.on('update-status', status => {
-    console.log('Status update:', status);
-    cheatingDaddy.setStatus(status);
-});
+if (typeof window !== 'undefined' && window.electronAPI && typeof window.electronAPI.on === 'function') {
+    window.electronAPI.on('update-status', status => {
+        console.log('Status update:', status);
+        cheatingDaddy.setStatus(status);
+    });
+}
 
 async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'medium') {
     // Store the image quality for manual screenshots
@@ -398,7 +402,10 @@ function setupLinuxMicProcessing(micStream) {
     };
 
     micSource.connect(micProcessor);
-    micProcessor.connect(micAudioContext.destination);
+    const muteGain = micAudioContext.createGain();
+    muteGain.gain.value = 0;
+    micProcessor.connect(muteGain);
+    muteGain.connect(micAudioContext.destination);
 
     // Store processor reference for cleanup
     micAudioProcessor = micProcessor;
@@ -431,7 +438,10 @@ function setupLinuxSystemAudioProcessing() {
     };
 
     source.connect(audioProcessor);
-    audioProcessor.connect(audioContext.destination);
+    const muteGain = audioContext.createGain();
+    muteGain.gain.value = 0;
+    audioProcessor.connect(muteGain);
+    muteGain.connect(audioContext.destination);
 }
 
 function setupWindowsLoopbackProcessing() {
@@ -461,7 +471,10 @@ function setupWindowsLoopbackProcessing() {
     };
 
     source.connect(audioProcessor);
-    audioProcessor.connect(audioContext.destination);
+    const muteGain = audioContext.createGain();
+    muteGain.gain.value = 0;
+    audioProcessor.connect(muteGain);
+    muteGain.connect(audioContext.destination);
 }
 
 async function captureScreenshot(imageQuality = 'medium', isManual = false) {
@@ -692,7 +705,9 @@ async function captureManualScreenshot(imageQuality = null) {
 }
 
 // Expose functions to global scope for external access
-window.captureManualScreenshot = captureManualScreenshot;
+if (typeof window !== 'undefined') {
+    window.captureManualScreenshot = captureManualScreenshot;
+}
 
 function stopCapture() {
     if (screenshotInterval) {
@@ -770,47 +785,49 @@ async function sendTextMessage(text) {
 }
 
 // Listen for conversation data from main process and save to storage
-window.electronAPI.on('save-conversation-turn', async data => {
-    try {
-        await storage.saveSession(data.sessionId, { conversationHistory: data.fullHistory });
-        console.log('Conversation session saved:', data.sessionId);
-    } catch (error) {
-        console.error('Error saving conversation session:', error);
-    }
-});
+if (typeof window !== 'undefined' && window.electronAPI && typeof window.electronAPI.on === 'function') {
+    window.electronAPI.on('save-conversation-turn', async data => {
+        try {
+            await storage.saveSession(data.sessionId, { conversationHistory: data.fullHistory });
+            console.log('Conversation session saved:', data.sessionId);
+        } catch (error) {
+            console.error('Error saving conversation session:', error);
+        }
+    });
 
-// Listen for session context (profile info) when session starts
-window.electronAPI.on('save-session-context', async data => {
-    try {
-        await storage.saveSession(data.sessionId, {
-            profile: data.profile,
-            customPrompt: data.customPrompt
-        });
-        console.log('Session context saved:', data.sessionId, 'profile:', data.profile);
-    } catch (error) {
-        console.error('Error saving session context:', error);
-    }
-});
+    // Listen for session context (profile info) when session starts
+    window.electronAPI.on('save-session-context', async data => {
+        try {
+            await storage.saveSession(data.sessionId, {
+                profile: data.profile,
+                customPrompt: data.customPrompt
+            });
+            console.log('Session context saved:', data.sessionId, 'profile:', data.profile);
+        } catch (error) {
+            console.error('Error saving session context:', error);
+        }
+    });
 
-// Listen for screen analysis responses (from ctrl+enter)
-window.electronAPI.on('save-screen-analysis', async data => {
-    try {
-        await storage.saveSession(data.sessionId, {
-            screenAnalysisHistory: data.fullHistory,
-            profile: data.profile,
-            customPrompt: data.customPrompt
-        });
-        console.log('Screen analysis saved:', data.sessionId);
-    } catch (error) {
-        console.error('Error saving screen analysis:', error);
-    }
-});
+    // Listen for screen analysis responses (from ctrl+enter)
+    window.electronAPI.on('save-screen-analysis', async data => {
+        try {
+            await storage.saveSession(data.sessionId, {
+                screenAnalysisHistory: data.fullHistory,
+                profile: data.profile,
+                customPrompt: data.customPrompt
+            });
+            console.log('Screen analysis saved:', data.sessionId);
+        } catch (error) {
+            console.error('Error saving screen analysis:', error);
+        }
+    });
 
-// Listen for emergency erase command from main process
-window.electronAPI.on('clear-sensitive-data', async () => {
-    console.log('Clearing all data...');
-    await storage.clearAll();
-});
+    // Listen for emergency erase command from main process
+    window.electronAPI.on('clear-sensitive-data', async () => {
+        console.log('Clearing all data...');
+        await storage.clearAll();
+    });
+}
 
 // Handle shortcuts based on current view
 function handleShortcut(shortcutKey) {
@@ -826,7 +843,7 @@ function handleShortcut(shortcutKey) {
 }
 
 // Create reference to the main app element
-const cheatingDaddyApp = document.querySelector('cheating-daddy-app');
+const cheatingDaddyApp = typeof document !== 'undefined' ? document.querySelector('cheating-daddy-app') : null;
 
 // ============ THEME SYSTEM ============
 const theme = {
@@ -1060,13 +1077,13 @@ const cheatingDaddy = {
     e: () => cheatingDaddyApp,
 
     // App state functions - access properties directly from the app element
-    getCurrentView: () => cheatingDaddyApp.currentView,
-    getLayoutMode: () => cheatingDaddyApp.layoutMode,
+    getCurrentView: () => cheatingDaddyApp?.currentView,
+    getLayoutMode: () => cheatingDaddyApp?.layoutMode,
 
     // Status and response functions
-    setStatus: text => cheatingDaddyApp.setStatus(text),
-    addNewResponse: response => cheatingDaddyApp.addNewResponse(response),
-    updateCurrentResponse: response => cheatingDaddyApp.updateCurrentResponse(response),
+    setStatus: text => cheatingDaddyApp?.setStatus(text),
+    addNewResponse: response => cheatingDaddyApp?.addNewResponse(response),
+    updateCurrentResponse: response => cheatingDaddyApp?.updateCurrentResponse(response),
 
     // Core functionality
     initializeGemini,
@@ -1089,26 +1106,113 @@ const cheatingDaddy = {
     // Platform detection
     isLinux: isLinux,
     isMacOS: isMacOS,
+
+    // Push-to-talk inspection & utilities
+    isEditableTarget,
+    getIsPushToTalk: () => isPushToTalk,
+    setIsPushToTalk: val => { isPushToTalk = Boolean(val); },
 };
 
+// Helper to determine if an event target or currently focused element is text-editable
+function isEditableTarget(e) {
+    if (!e) return false;
+
+    // Check composedPath elements (handles shadow DOM encapsulation in custom elements)
+    if (e.composedPath && typeof e.composedPath === 'function') {
+        const path = e.composedPath();
+        if (Array.isArray(path)) {
+            for (const el of path) {
+                if (!el) continue;
+                if (el.isContentEditable) return true;
+                if (typeof el.getAttribute === 'function' && el.getAttribute('contenteditable') === 'true') return true;
+                const tag = el.tagName ? el.tagName.toUpperCase() : '';
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+            }
+        }
+    }
+
+    // Direct target check
+    const target = e.target;
+    if (target) {
+        if (target.isContentEditable) return true;
+        if (typeof target.getAttribute === 'function' && target.getAttribute('contenteditable') === 'true') return true;
+        const tag = target.tagName ? target.tagName.toUpperCase() : '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    }
+
+    // Check document.activeElement and nested shadow activeElement
+    function checkActiveElement(el) {
+        if (!el) return false;
+        if (el.isContentEditable) return true;
+        if (typeof el.getAttribute === 'function' && el.getAttribute('contenteditable') === 'true') return true;
+        const tag = el.tagName ? el.tagName.toUpperCase() : '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+        if (el.shadowRoot && el.shadowRoot.activeElement) {
+            return checkActiveElement(el.shadowRoot.activeElement);
+        }
+        return false;
+    }
+
+    if (typeof document !== 'undefined' && document.activeElement) {
+        if (checkActiveElement(document.activeElement)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 // Make it globally available
-window.cheatingDaddy = cheatingDaddy;
+if (typeof window !== 'undefined') {
+    window.cheatingDaddy = cheatingDaddy;
+}
 
 function initSpaceKeyLogging() {
+    if (typeof document === 'undefined') return;
+
     document.addEventListener('keydown', e => {
         if (e.code === 'Space' && !e.repeat) {
+            if (isEditableTarget(e)) {
+                return;
+            }
             isPushToTalk = true;
             console.log('SPACE DOWN');
         }
     });
+
     document.addEventListener('keyup', e => {
         if (e.code === 'Space') {
+            if (isEditableTarget(e)) {
+                return;
+            }
+            if (!isPushToTalk) {
+                return;
+            }
             isPushToTalk = false;
             console.log('SPACE UP');
             // Trigger pending transcript processing
-            window.electronAPI.triggerPendingResponse().catch(err => {
-                console.error('Failed to trigger pending response:', err);
-            });
+            if (typeof window !== 'undefined' && window.electronAPI && typeof window.electronAPI.triggerPendingResponse === 'function') {
+                window.electronAPI.triggerPendingResponse().catch(err => {
+                    console.error('Failed to trigger pending response:', err);
+                });
+            }
+        }
+    });
+
+    // Reset push-to-talk if window blurs or focus enters an editable target
+    if (typeof window !== 'undefined') {
+        window.addEventListener('blur', () => {
+            if (isPushToTalk) {
+                isPushToTalk = false;
+                console.log('PTT reset on window blur');
+            }
+        });
+    }
+
+    document.addEventListener('focusin', e => {
+        if (isPushToTalk && isEditableTarget(e)) {
+            isPushToTalk = false;
+            console.log('PTT reset on editable focusin');
         }
     });
 }
@@ -1117,8 +1221,21 @@ function initSpaceKeyLogging() {
 initSpaceKeyLogging();
 
 // Load theme after DOM is ready
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => theme.load());
-} else {
-    theme.load();
+if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => theme.load());
+    } else {
+        theme.load();
+    }
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+        cheatingDaddy,
+        isEditableTarget,
+        initSpaceKeyLogging,
+        setupLinuxMicProcessing,
+        setupLinuxSystemAudioProcessing,
+        setupWindowsLoopbackProcessing,
+    };
 }

@@ -114,6 +114,12 @@ function createWindow(sendToRenderer, geminiSessionRef) {
         }, 150);
     });
 
+    mainWindow.on('closed', () => {
+        try {
+            globalShortcut.unregisterAll();
+        } catch (_) {}
+    });
+
     setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef);
 
     return mainWindow;
@@ -149,22 +155,22 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
 
     const movementActions = {
         moveUp: () => {
-            if (!mainWindow.isVisible()) return;
+            if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
             const [currentX, currentY] = mainWindow.getPosition();
             mainWindow.setPosition(currentX, currentY - moveIncrement);
         },
         moveDown: () => {
-            if (!mainWindow.isVisible()) return;
+            if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
             const [currentX, currentY] = mainWindow.getPosition();
             mainWindow.setPosition(currentX, currentY + moveIncrement);
         },
         moveLeft: () => {
-            if (!mainWindow.isVisible()) return;
+            if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
             const [currentX, currentY] = mainWindow.getPosition();
             mainWindow.setPosition(currentX - moveIncrement, currentY);
         },
         moveRight: () => {
-            if (!mainWindow.isVisible()) return;
+            if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
             const [currentX, currentY] = mainWindow.getPosition();
             mainWindow.setPosition(currentX + moveIncrement, currentY);
         },
@@ -186,6 +192,7 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
     if (keybinds.toggleVisibility) {
         try {
             globalShortcut.register(keybinds.toggleVisibility, () => {
+                if (!mainWindow || mainWindow.isDestroyed()) return;
                 if (mainWindow.isVisible()) {
                     mainWindow.hide();
                 } else {
@@ -202,6 +209,7 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
     if (keybinds.toggleClickThrough) {
         try {
             globalShortcut.register(keybinds.toggleClickThrough, () => {
+                if (!mainWindow || mainWindow.isDestroyed()) return;
                 mouseEventsIgnored = !mouseEventsIgnored;
                 if (mouseEventsIgnored) {
                     mainWindow.setIgnoreMouseEvents(true, { forward: true });
@@ -222,6 +230,7 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
     if (keybinds.nextStep) {
         try {
             globalShortcut.register(keybinds.nextStep, async () => {
+                if (!mainWindow || mainWindow.isDestroyed()) return;
                 console.log('Next step shortcut triggered');
                 try {
                     // Determine the shortcut key format
@@ -323,6 +332,11 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
 }
 
 function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
+    ipcMain.removeAllListeners('view-changed');
+    ipcMain.removeHandler('window-minimize');
+    ipcMain.removeAllListeners('update-keybinds');
+    ipcMain.removeHandler('toggle-window-visibility');
+
     ipcMain.on('view-changed', (event, view) => {
         if (!mainWindow.isDestroyed()) {
             if (view !== 'assistant') {
@@ -339,6 +353,7 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
 
     ipcMain.on('update-keybinds', (event, newKeybinds) => {
         if (!mainWindow.isDestroyed()) {
+            storage.setKeybinds(newKeybinds);
             updateGlobalShortcuts(newKeybinds, mainWindow, sendToRenderer, geminiSessionRef);
         }
     });
@@ -360,7 +375,6 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
             return { success: false, error: error.message };
         }
     });
-
 }
 
 module.exports = {

@@ -1,6 +1,6 @@
 {
-  "timestamp": "2026-09-18T16:03:00.337Z",
-  "elapsedMs": 3512,
+  "timestamp": "2026-12-28T20:56:43.461Z",
+  "elapsedMs": 24,
   "counts": {
     "transcripts": 0,
     "generateAnswer": 1,
@@ -31,90 +31,85 @@
   },
   "requests": [
     {
-      "id": "groq_1789747376829_mi5o",
+      "id": "groq_1798491403445_8mxy",
       "type": "groq",
       "model": "openai/gpt-oss-120b",
-      "fingerprint": "393a7a070943b7f6",
-      "promptChars": 46,
-      "systemChars": 28,
-      "historyChars": 46,
+      "fingerprint": "09865baddec8d306",
+      "promptChars": 33,
+      "systemChars": 2423,
+      "historyChars": 33,
       "messagesCount": 2,
       "userMessagesCount": 1,
       "assistantMessagesCount": 0,
       "systemMessagesCount": 1,
-      "startTime": 1789747376830,
+      "startTime": 1798491403445,
       "firstTokenTime": null,
       "ttft": null,
-      "endTime": 1789747376832,
-      "duration": 2,
+      "endTime": 1798491403446,
+      "duration": 1,
       "success": false,
-      "error": "Groq HTTP 500: {\"error\":{\"message\":\"Simulated 500\"}}",
+      "error": "Groq HTTP 500: {\"error\":{\"message\":\"Simulated Groq 500\"}}",
       "isFallback": false,
       "actualUsage": null,
       "actualTokensAvailable": false,
       "estimatedTokens": {
-        "input": 30,
+        "input": 622,
         "output": 1,
-        "total": 31
+        "total": 623
       },
       "outputChars": 0
     },
     {
-      "id": "gemini_1789747376837_hxxc",
+      "id": "gemini_1798491403450_ps8t",
       "type": "gemini_fallback",
       "model": "gemini-3.5-flash",
-      "fingerprint": "393a7a070943b7f6",
-      "promptChars": 46,
-      "historyChars": 119,
+      "fingerprint": "09865baddec8d306",
+      "promptChars": 33,
+      "historyChars": 2501,
       "messagesCount": 3,
       "userMessagesCount": 2,
       "assistantMessagesCount": 1,
-      "startTime": 1789747376838,
-      "firstTokenTime": 1789747380097,
-      "ttft": 3259,
-      "endTime": 1789747380336,
-      "duration": 3498,
+      "startTime": 1798491403451,
+      "firstTokenTime": 1798491403451,
+      "ttft": 0,
+      "endTime": 1798491403460,
+      "duration": 9,
       "success": true,
       "error": null,
       "isFallback": true,
-      "actualUsage": {
-        "prompt_tokens": 26,
-        "completion_tokens": 55,
-        "total_tokens": 439,
-        "thoughts_tokens": 358
-      },
-      "actualTokensAvailable": true,
+      "actualUsage": null,
+      "actualTokensAvailable": false,
       "estimatedTokens": {
-        "input": 41,
-        "output": 71,
-        "total": 112
+        "input": 634,
+        "output": 7,
+        "total": 641
       },
-      "outputChars": 285
+      "outputChars": 29
     }
   ],
   "transcriptsSeen": {},
   "historySnapshots": [
     {
-      "timestamp": 1789747376830,
+      "timestamp": 1798491403445,
       "type": "groq_pre_request",
       "messagesCount": 2,
       "userCount": 1,
       "assistantCount": 0,
       "systemCount": 1,
-      "totalChars": 74
+      "totalChars": 2456
     },
     {
-      "timestamp": 1789747376838,
+      "timestamp": 1798491403451,
       "type": "gemini_fallback_pre_request",
       "messagesCount": 3,
       "userCount": 2,
       "assistantCount": 1,
-      "totalChars": 119
+      "totalChars": 2501
     }
   ],
   "overhead": {
-    "totalCalls": 12,
-    "totalOverheadMs": 8.068,
+    "totalCalls": 8,
+    "totalOverheadMs": 5.618,
     "errors": []
   }
 }

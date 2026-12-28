@@ -2,8 +2,14 @@ const { GoogleGenAI, Modality, EndSensitivity } = require('@google/genai');
 const { BrowserWindow, ipcMain } = require('electron');
 const { spawn } = require('child_process');
 const { saveDebugAudio } = require('../audioUtils');
-const { getSystemPrompt } = require('./prompts');
-const { getAvailableModel, incrementLimitCount, getApiKey, getGroqApiKey, incrementCharUsage, getModelForToday } = require('../storage');
+const {
+    getSystemPrompt,
+    classifyInterviewQuestion,
+    getAdaptiveStrategy,
+    buildAdaptiveSystemPrompt
+} = require('./prompts');
+const storage = require('../storage');
+const { getAvailableModel, incrementLimitCount, getApiKey, getGroqApiKey, incrementCharUsage, getModelForToday, getPreferences } = storage;
 const { connectCloud, sendCloudAudio, sendCloudText, sendCloudImage, closeCloud, isCloudActive, setOnTurnComplete } = require('./cloud');
 const { getTelemetry } = require('./telemetry');
 
@@ -85,6 +91,12 @@ let currentProfile = null;
 let currentCustomPrompt = null;
 let isInitializingSession = false;
 let currentSystemPrompt = null;
+
+// Phase 4.3: Lightweight telemetry cache for classification inspection
+let lastClassificationTelemetry = null;
+function getLastClassificationTelemetry() {
+    return lastClassificationTelemetry ? { ...lastClassificationTelemetry } : null;
+}
 
 function formatSpeakerResults(results) {
     let text = '';
@@ -237,6 +249,7 @@ const MAX_RECONNECT_ATTEMPTS = 3;
 const RECONNECT_DELAY = 2000;
 
 function sendToRenderer(channel, data) {
+    if (!BrowserWindow || typeof BrowserWindow.getAllWindows !== 'function') return;
     const windows = BrowserWindow.getAllWindows();
     if (windows.length > 0) {
         windows[0].webContents.send(channel, data);
@@ -267,6 +280,9 @@ function initializeNewSession(profile = null, customPrompt = null) {
     groqConversationHistory = [];
     currentProfile = profile;
     currentCustomPrompt = customPrompt;
+    if (profile) {
+        currentSystemPrompt = getSystemPrompt(profile, customPrompt || '');
+    }
     console.log('New conversation session started:', currentSessionId, 'profile:', profile);
 
     // Save initial session with profile context
@@ -336,11 +352,12 @@ function getCurrentSessionData() {
 async function getEnabledTools() {
     const tools = [];
 
-    // Check if Google Search is enabled (default: true)
-    const googleSearchEnabled = await getStoredSetting('googleSearchEnabled', 'true');
+    // Check if Google Search is enabled (reads directly from storage preferences; supports boolean and legacy string)
+    const stored = getStoredSetting('googleSearchEnabled', false);
+    const googleSearchEnabled = stored === true || stored === 'true';
     console.log('Google Search enabled:', googleSearchEnabled);
 
-    if (googleSearchEnabled === 'true') {
+    if (googleSearchEnabled) {
         tools.push({ googleSearch: {} });
         console.log('Added Google Search tool');
     } else {
@@ -350,36 +367,20 @@ async function getEnabledTools() {
     return tools;
 }
 
-async function getStoredSetting(key, defaultValue) {
+function getStoredSetting(key, defaultValue) {
     try {
-        const windows = BrowserWindow.getAllWindows();
-        if (windows.length > 0) {
-            // Wait a bit for the renderer to be ready
-            await new Promise(resolve => setTimeout(resolve, 100));
-
-            // Try to get setting from renderer process localStorage
-            const value = await windows[0].webContents.executeJavaScript(`
-                (function() {
-                    try {
-                        if (typeof localStorage === 'undefined') {
-                            console.log('localStorage not available yet for ${key}');
-                            return '${defaultValue}';
-                        }
-                        const stored = localStorage.getItem('${key}');
-                        console.log('Retrieved setting ${key}:', stored);
-                        return stored || '${defaultValue}';
-                    } catch (e) {
-                        console.error('Error accessing localStorage for ${key}:', e);
-                        return '${defaultValue}';
-                    }
-                })()
-            `);
-            return value;
+        const preferences = (storage && typeof storage.getPreferences === 'function')
+            ? storage.getPreferences()
+            : getPreferences();
+        if (preferences && key in preferences) {
+            const val = preferences[key];
+            if (val !== undefined && val !== null) {
+                return val;
+            }
         }
     } catch (error) {
         console.error('Error getting stored setting for', key, ':', error.message);
     }
-    console.log('Using default value for', key, ':', defaultValue);
     return defaultValue;
 }
 
@@ -412,10 +413,36 @@ async function executeGenerateAnswer(prompt, options = {}) {
     const genContext = getTelemetry().onGenerateAnswerStart(prompt, 'generateAnswer');
     // --- INSTRUMENTATION END ---
 
+    // Phase 4.3: Classify question and compose adaptive system prompt
+    const classification = classifyInterviewQuestion(prompt, groqConversationHistory);
+    const strategy = getAdaptiveStrategy(classification.type);
+    const basePrompt = currentSystemPrompt || getSystemPrompt(currentProfile || 'interview', currentCustomPrompt || '');
+    const adaptivePrompt = buildAdaptiveSystemPrompt(basePrompt, strategy);
+
+    console.log(`[Adaptive] Type: ${classification.type} (confidence: ${classification.confidence.toFixed(2)}, isFollowUp: ${Boolean(classification.isFollowUp)}) -> Strategy: ${strategy.type}`);
+
+    try {
+        lastClassificationTelemetry = {
+            questionType: classification.type,
+            confidence: classification.confidence,
+            matchedSignals: classification.matchedSignals || [],
+            isFollowUp: classification.isFollowUp === true
+        };
+        const telemetry = getTelemetry();
+        if (telemetry && typeof telemetry.onClassification === 'function') {
+            telemetry.onClassification({
+                ...lastClassificationTelemetry,
+                requestId
+            });
+        }
+    } catch (telemetryErr) {
+        // Non-critical: failure must never break answer generation
+    }
+
     try {
         console.log('Using provider: Groq');
         try {
-            await sendToGroq(prompt, fragmentController ? fragmentController.signal : null);
+            await sendToGroq(prompt, fragmentController ? fragmentController.signal : null, adaptivePrompt);
             getTelemetry().onGenerateAnswerEnd(genContext, true);
             return;
         } catch (groqError) {
@@ -428,7 +455,7 @@ async function executeGenerateAnswer(prompt, options = {}) {
             console.error('Groq failed:', groqError);
             console.log('Falling back to Gemini');
             try {
-                await sendToGemma(prompt);
+                await sendToGemma(prompt, adaptivePrompt);
                 getTelemetry().onGenerateAnswerEnd(genContext, true);
                 return;
             } catch (gemError) {
@@ -503,7 +530,7 @@ function stripThinkingTags(text) {
     return text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
 }
 
-async function sendToGroq(transcription, customSignal = null) {
+async function sendToGroq(transcription, customSignal = null, customSystemPrompt = null) {
     const groqApiKey = getGroqApiKey();
     if (!groqApiKey) {
         console.log('No Groq API key configured, skipping Groq response');
@@ -534,7 +561,7 @@ async function sendToGroq(transcription, customSignal = null) {
             groqConversationHistory.slice(-MAX_HISTORY_MESSAGES);
     }
 
-    const systemContent = currentSystemPrompt || 'You are a helpful assistant.';
+    const systemContent = customSystemPrompt || currentSystemPrompt || 'You are a helpful assistant.';
     const messages = [
         { role: 'system', content: systemContent },
         ...groqConversationHistory
@@ -649,17 +676,23 @@ async function sendToGroq(transcription, customSignal = null) {
         const decoder = new TextDecoder();
         let fullText = '';
         let isFirst = true;
+        let sseBuffer = '';
 
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
 
-            const chunk = decoder.decode(value, { stream: true });
-            const lines = chunk.split('\n').filter(line => line.trim() !== '');
+            sseBuffer += decoder.decode(value, { stream: true });
+            const lines = sseBuffer.split('\n');
+            // Keep the last, potentially partial line in the buffer
+            sseBuffer = lines.pop() || '';
 
             for (const line of lines) {
-                if (line.startsWith('data: ')) {
-                    const data = line.slice(6);
+                const trimmedLine = line.trim();
+                if (!trimmedLine) continue;
+
+                if (trimmedLine.startsWith('data: ')) {
+                    const data = trimmedLine.slice(6);
                     if (data === '[DONE]') continue;
 
                     try {
@@ -684,7 +717,7 @@ async function sendToGroq(transcription, customSignal = null) {
         const cleanedResponse = stripThinkingTags(fullText);
         const modelKey = modelToUse.split('/').pop();
 
-        const systemPromptChars = (currentSystemPrompt || 'You are a helpful assistant.').length;
+        const systemPromptChars = systemContent.length;
         const historyChars = groqConversationHistory.reduce((sum, msg) => sum + (msg.content || '').length, 0);
         const inputChars = systemPromptChars + historyChars;
         const outputChars = cleanedResponse.length;
@@ -724,7 +757,7 @@ async function sendToGroq(transcription, customSignal = null) {
     }
 }
 
-async function sendToGemma(transcription) {
+async function sendToGemma(transcription, customSystemPrompt = null) {
     const apiKey = getApiKey();
     if (!apiKey) {
         console.log('No Gemini API key configured');
@@ -758,7 +791,7 @@ async function sendToGemma(transcription) {
             parts: [{ text: msg.content }]
         }));
 
-        const systemPrompt = currentSystemPrompt || 'You are a helpful assistant.';
+        const systemPrompt = customSystemPrompt || currentSystemPrompt || 'You are a helpful assistant.';
         const messagesWithSystem = [
             { role: 'user', parts: [{ text: systemPrompt }] },
             { role: 'model', parts: [{ text: 'Understood. I will follow these instructions.' }] },
@@ -792,7 +825,7 @@ async function sendToGemma(transcription) {
             }
         }
 
-        const systemPromptChars = (currentSystemPrompt || 'You are a helpful assistant.').length;
+        const systemPromptChars = systemPrompt.length;
         const historyChars = trimmedHistory.reduce((sum, msg) => sum + (msg.content || '').length, 0);
         const inputChars = systemPromptChars + historyChars;
         const outputChars = fullText.length;
@@ -873,7 +906,19 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                     sendToRenderer('update-status', 'Live session connected');
                 },
                 onmessage: async function (message) {
-                    console.log('----------------', message);
+                    if (process.env.DEBUG_LIVE === '1') {
+                        const parts = message.serverContent?.modelTurn?.parts;
+                        const audioBytes = parts
+                            ? parts.reduce((acc, p) => acc + (p.inlineData?.data ? p.inlineData.data.length : 0), 0)
+                            : 0;
+                        const hasInputTranscript = Boolean(
+                            message.serverContent?.inputTranscription?.results ||
+                            message.serverContent?.inputTranscription?.text
+                        );
+                        const turnComplete = Boolean(message.serverContent?.turnComplete);
+                        const interrupted = Boolean(message.serverContent?.interrupted);
+                        console.log(`[Live WS Frame] audioBytes=${audioBytes} inputTranscript=${hasInputTranscript} turnComplete=${turnComplete} interrupted=${interrupted}`);
+                    }
 
                     // Track audio output received from Gemini Live
                     if (message.serverContent?.modelTurn?.parts) {
@@ -1621,4 +1666,8 @@ module.exports = {
     isPreemptionError,
     PreemptionError,
     getInFlightFragmentController: () => inFlightFragmentController,
+    // Phase 4.3: Adaptive pipeline integration
+    getLastClassificationTelemetry,
+    executeGenerateAnswer,
+    sendToGroq,
 };

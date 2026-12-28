@@ -2,13 +2,30 @@ if (require('electron-squirrel-startup')) {
     process.exit(0);
 }
 
-const { app, BrowserWindow, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, globalShortcut } = require('electron');
 const { createWindow, updateGlobalShortcuts } = require('./utils/window');
 const { setupGeminiIpcHandlers, stopMacOSAudioCapture, sendToRenderer } = require('./utils/gemini');
+const { closeCloud } = require('./utils/cloud');
 const storage = require('./storage');
 
 const geminiSessionRef = { current: null };
 let mainWindow = null;
+
+function cleanupResources() {
+    stopMacOSAudioCapture();
+    try {
+        closeCloud();
+    } catch (_) {}
+    try {
+        globalShortcut.unregisterAll();
+    } catch (_) {}
+    if (geminiSessionRef.current) {
+        try {
+            geminiSessionRef.current.close();
+        } catch (_) {}
+        geminiSessionRef.current = null;
+    }
+}
 
 function createMainWindow() {
     mainWindow = createWindow(sendToRenderer, geminiSessionRef);
@@ -16,7 +33,7 @@ function createMainWindow() {
 }
 
 app.whenReady().then(async () => {
-    // Initialize storage (checks version, resets if needed)
+    // Initialize storage safely without deleting user data or credentials
     storage.initializeStorage();
 
     // Trigger screen recording permission prompt on macOS if not already granted
@@ -32,14 +49,14 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
-    stopMacOSAudioCapture();
+    cleanupResources();
     if (process.platform !== 'darwin') {
         app.quit();
     }
 });
 
 app.on('before-quit', () => {
-    stopMacOSAudioCapture();
+    cleanupResources();
 });
 
 app.on('activate', () => {
@@ -288,14 +305,6 @@ function setupGeneralIpcHandlers() {
         } catch (error) {
             console.error('Error opening external URL:', error);
             return { success: false, error: error.message };
-        }
-    });
-
-    ipcMain.on('update-keybinds', (event, newKeybinds) => {
-        if (mainWindow) {
-            // Also save to storage
-            storage.setKeybinds(newKeybinds);
-            updateGlobalShortcuts(newKeybinds, mainWindow, sendToRenderer, geminiSessionRef);
         }
     });
 
