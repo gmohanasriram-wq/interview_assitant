@@ -53,9 +53,14 @@ Follow these guidelines when working on UI code:
 
 ## Tests
 
-No automated tests yet. When a suite is added, run `npm test` before each
-commit. Until then, at minimum ensure `npm install` and `npm start` work after
-merging upstream changes.
+Automated tests now exist (see README "Testing & Verification"):
+
+- `npm test` — plain-Node suites (temp-home isolated, no network)
+- `npm run test:electron` — mocked Electron suites (temp-home isolated, no network)
+- `npm run test:live` — live integration suites that use real API keys/network (opt-in only)
+
+Run `npm test` before each commit. Also ensure `npm install` and `npm start`
+work after merging upstream changes.
 
 ## Merging upstream PRs
 

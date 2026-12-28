@@ -96,8 +96,9 @@ out/
 
 # Temporary audio test files (preserve integration test audio)
 *.wav
-!diag_speech_long.wav
+!test/fixtures/diag_speech_long.wav
 
 # Generated experiment and benchmark result files
 *_results.json
 *_results.*.json
+test-results/

@@ -25,12 +25,13 @@ const DEFAULT_PREFERENCES = {
     selectedImageQuality: 'medium',
     advancedMode: false,
     audioMode: 'speaker_only',
-    fontSize: 'medium',
+    fontSize: 20,
     backgroundTransparency: 0.8,
     googleSearchEnabled: false,
     ollamaHost: 'http://127.0.0.1:11434',
     ollamaModel: 'llama3.1',
     whisperModel: 'Xenova/whisper-small',
+    telemetryEnabled: false,
 };
 
 const DEFAULT_KEYBINDS = null; // null means use system defaults
@@ -93,17 +94,34 @@ function readJsonFile(filePath, defaultValue) {
     return defaultValue;
 }
 
-// Helper to write JSON file safely
+// Helper to write JSON file atomically (write to a temp file in the same directory, then rename)
 function writeJsonFile(filePath, data) {
+    const tmpPath = filePath + '.tmp';
     try {
         const dir = path.dirname(filePath);
         if (!fs.existsSync(dir)) {
             fs.mkdirSync(dir, { recursive: true });
         }
-        fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+        fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+        fs.renameSync(tmpPath, filePath);
         return true;
     } catch (error) {
+        try {
+            if (fs.existsSync(tmpPath)) {
+                fs.unlinkSync(tmpPath);
+            }
+        } catch (_) { }
         console.error(`Error writing ${filePath}:`, error.message);
+        throw new Error(`Failed to write ${filePath}: ${error.message}`);
+    }
+}
+
+// Best-effort write used during startup/bootstrap so a failed write never crashes the app
+function writeJsonFileBestEffort(filePath, data) {
+    try {
+        return writeJsonFile(filePath, data);
+    } catch (error) {
+        console.error(`Bootstrap write failed for ${filePath}:`, error.message);
         return false;
     }
 }
@@ -148,57 +166,66 @@ function resetConfigDir() {
 
 // Non-destructively initialize configuration and storage
 function initializeStorage() {
-    const configDir = getConfigDir();
-    const historyDir = getHistoryDir();
+    try {
+        const configDir = getConfigDir();
+        const historyDir = getHistoryDir();
 
-    // Ensure directory structure exists
-    if (!fs.existsSync(configDir)) {
-        fs.mkdirSync(configDir, { recursive: true });
-    }
-    if (!fs.existsSync(historyDir)) {
-        fs.mkdirSync(historyDir, { recursive: true });
-    }
-
-    // Ensure config.json exists with current schema version without destroying user settings
-    const configPath = getConfigPath();
-    if (!fs.existsSync(configPath)) {
-        writeJsonFile(configPath, DEFAULT_CONFIG);
-    } else {
+        // Ensure directory structure exists
         try {
-            const existingConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-            if (!existingConfig.configVersion || existingConfig.configVersion !== CONFIG_VERSION) {
-                writeJsonFile(configPath, { ...DEFAULT_CONFIG, ...existingConfig, configVersion: CONFIG_VERSION });
+            if (!fs.existsSync(configDir)) {
+                fs.mkdirSync(configDir, { recursive: true });
+            }
+            if (!fs.existsSync(historyDir)) {
+                fs.mkdirSync(historyDir, { recursive: true });
             }
         } catch (e) {
-            console.warn('config.json was corrupt, backing up and creating fresh config:', e.message);
-            try {
-                fs.copyFileSync(configPath, configPath + '.corrupt.' + Date.now());
-            } catch (_) {}
-            writeJsonFile(configPath, DEFAULT_CONFIG);
+            console.error('Failed to create storage directories:', e.message);
+            return;
         }
-    }
 
-    // Ensure credentials.json exists; NEVER overwrite existing user credentials on startup
-    const credentialsPath = getCredentialsPath();
-    if (!fs.existsSync(credentialsPath)) {
-        writeJsonFile(credentialsPath, DEFAULT_CREDENTIALS);
-    }
-
-    // Ensure preferences.json exists with defaults merged into any existing user preferences
-    const preferencesPath = getPreferencesPath();
-    if (!fs.existsSync(preferencesPath)) {
-        writeJsonFile(preferencesPath, DEFAULT_PREFERENCES);
-    } else {
-        try {
-            const existingPrefs = JSON.parse(fs.readFileSync(preferencesPath, 'utf8'));
-            writeJsonFile(preferencesPath, { ...DEFAULT_PREFERENCES, ...existingPrefs });
-        } catch (e) {
-            console.warn('preferences.json was corrupt, backing up and creating fresh preferences:', e.message);
+        // Ensure config.json exists with current schema version without destroying user settings
+        const configPath = getConfigPath();
+        if (!fs.existsSync(configPath)) {
+            writeJsonFileBestEffort(configPath, DEFAULT_CONFIG);
+        } else {
             try {
-                fs.copyFileSync(preferencesPath, preferencesPath + '.corrupt.' + Date.now());
-            } catch (_) {}
-            writeJsonFile(preferencesPath, DEFAULT_PREFERENCES);
+                const existingConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+                if (!existingConfig.configVersion || existingConfig.configVersion !== CONFIG_VERSION) {
+                    writeJsonFileBestEffort(configPath, { ...DEFAULT_CONFIG, ...existingConfig, configVersion: CONFIG_VERSION });
+                }
+            } catch (e) {
+                console.warn('config.json was corrupt, backing up and creating fresh config:', e.message);
+                try {
+                    fs.copyFileSync(configPath, configPath + '.corrupt.' + Date.now());
+                } catch (_) {}
+                writeJsonFileBestEffort(configPath, DEFAULT_CONFIG);
+            }
         }
+
+        // Ensure credentials.json exists; NEVER overwrite existing user credentials on startup
+        const credentialsPath = getCredentialsPath();
+        if (!fs.existsSync(credentialsPath)) {
+            writeJsonFileBestEffort(credentialsPath, DEFAULT_CREDENTIALS);
+        }
+
+        // Ensure preferences.json exists with defaults merged into any existing user preferences
+        const preferencesPath = getPreferencesPath();
+        if (!fs.existsSync(preferencesPath)) {
+            writeJsonFileBestEffort(preferencesPath, DEFAULT_PREFERENCES);
+        } else {
+            try {
+                const existingPrefs = JSON.parse(fs.readFileSync(preferencesPath, 'utf8'));
+                writeJsonFileBestEffort(preferencesPath, { ...DEFAULT_PREFERENCES, ...existingPrefs });
+            } catch (e) {
+                console.warn('preferences.json was corrupt, backing up and creating fresh preferences:', e.message);
+                try {
+                    fs.copyFileSync(preferencesPath, preferencesPath + '.corrupt.' + Date.now());
+                } catch (_) {}
+                writeJsonFileBestEffort(preferencesPath, DEFAULT_PREFERENCES);
+            }
+        }
+    } catch (e) {
+        console.error('Error initializing storage:', e.message);
     }
 }
 
@@ -252,7 +279,18 @@ function setGroqApiKey(groqApiKey) {
 
 function getPreferences() {
     const saved = readJsonFile(getPreferencesPath(), {});
-    return { ...DEFAULT_PREFERENCES, ...saved };
+    const prefs = { ...DEFAULT_PREFERENCES, ...(saved && typeof saved === 'object' ? saved : {}) };
+
+    // Normalize legacy/invalid font sizes (e.g. 'medium') to a numeric pixel value and clamp
+    if (typeof prefs.fontSize !== 'number' || !Number.isFinite(prefs.fontSize)) {
+        prefs.fontSize = DEFAULT_PREFERENCES.fontSize;
+    }
+    prefs.fontSize = Math.min(48, Math.max(10, prefs.fontSize));
+
+    // Telemetry is strict opt-in
+    prefs.telemetryEnabled = prefs.telemetryEnabled === true;
+
+    return prefs;
 }
 
 function setPreferences(preferences) {

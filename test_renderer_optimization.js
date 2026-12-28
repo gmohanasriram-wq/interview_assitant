@@ -1,6 +1,17 @@
-const { app, BrowserWindow } = require('electron');
-const path = require('path');
+// Deterministic Electron test: run via `npm run test:electron`.
+// Isolate all user data/keys in a throwaway temp home so real config is never touched.
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { pathToFileURL } = require('url');
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'meetpilot-electron-test-'));
+process.env.USERPROFILE = tmpHome;
+process.env.HOME = tmpHome;
+process.env.APPDATA = tmpHome;
+
+const { app, BrowserWindow } = require('electron');
+app.setPath('userData', path.join(tmpHome, 'userData'));
 
 app.whenReady().then(async () => {
     console.log('[TEST_RENDERER] Starting renderer optimization test suite...');
@@ -9,17 +20,23 @@ app.whenReady().then(async () => {
         show: false,
         webPreferences: {
             nodeIntegration: true,
-            contextIsolation: false
+            contextIsolation: false,
+            // Hidden windows throttle timers/rAF by default; the streaming simulation needs real timing.
+            backgroundThrottling: false
         }
     });
+
+    // Load local vendored assets via absolute file:// URLs so the test runs offline.
+    const markedUrl = pathToFileURL(path.join(__dirname, 'src/assets/marked-4.3.0.min.js')).href;
+    const purifyUrl = pathToFileURL(path.join(__dirname, 'src/assets/purify.min.js')).href;
 
     // Load an HTML page that imports marked, DOMPurify, Lit, and AssistantView
     const htmlContent = `
     <!DOCTYPE html>
     <html>
     <head>
-        <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-        <script src="https://cdn.jsdelivr.net/npm/dompurify/dist/purify.min.js"></script>
+        <script src="${markedUrl}"></script>
+        <script src="${purifyUrl}"></script>
     </head>
     <body>
         <div id="container"></div>
@@ -53,7 +70,8 @@ app.whenReady().then(async () => {
                 console.log('\\n1. Testing Markdown rendering...');
                 const mdSample = '# Header 1\\n**Bold text** and *italic text*\\n- Item 1\\n- Item 2\\n\\n\`\`\`js\\nconsole.log("hello");\\n\`\`\`';
                 const renderedMd = view.renderMarkdown(mdSample);
-                assert('Markdown headers rendered', renderedMd.includes('<h1>Header 1</h1>'));
+                // marked 4.3.0 adds a heading id attribute: <h1 id="header-1">Header 1</h1>
+                assert('Markdown headers rendered', /<h1[^>]*>Header 1<\\/h1>/.test(renderedMd));
                 assert('Markdown bold rendered', renderedMd.includes('<strong>Bold text</strong>'));
                 assert('Markdown list rendered', renderedMd.includes('<li>Item 1</li>') && renderedMd.includes('<li>Item 2</li>'));
                 assert('Markdown code rendered', renderedMd.includes('<code>') || renderedMd.includes('<pre>'));
@@ -61,7 +79,7 @@ app.whenReady().then(async () => {
 
                 // Test 2: DOMPurify Sanitization
                 console.log('\\n2. Testing DOMPurify sanitization...');
-                const maliciousSample = 'Dangerous <script>alert("xss")</script><img src="x" onerror="alert(1)">safe text';
+                const maliciousSample = 'Dangerous <script>alert("xss")<\\/script><img src="x" onerror="alert(1)">safe text';
                 const sanitized = view.renderMarkdown(maliciousSample);
                 assert('Script tags removed', !sanitized.includes('<script>') && !sanitized.includes('alert("xss")'));
                 assert('Onerror handlers stripped', !sanitized.includes('onerror='));
@@ -106,8 +124,10 @@ app.whenReady().then(async () => {
                     await new Promise(r => setTimeout(r, 3));
                 }
 
-                // Wait for final frame to settle
-                await new Promise(r => setTimeout(r, 50));
+                // Wait for the coalesced final frame to render. A plain timeout is flaky in a
+                // hidden window because requestAnimationFrame cadence is not guaranteed.
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                await new Promise(r => setTimeout(r, 20));
                 const streamDuration = performance.now() - streamStartTime;
 
                 console.log('  Stream simulation finished in ' + streamDuration.toFixed(1) + 'ms');
@@ -144,9 +164,10 @@ app.whenReady().then(async () => {
     </html>
     `;
 
-    const tmpHtmlPath = path.join(__dirname, 'test_renderer_tmp.html');
+    const tmpHtmlPath = path.join(__dirname, `test_renderer_tmp_${process.pid}.html`);
     fs.writeFileSync(tmpHtmlPath, htmlContent);
 
+    let exitCode = 0;
     try {
         await win.loadFile(tmpHtmlPath);
         // Wait for page scripts to load
@@ -157,25 +178,27 @@ app.whenReady().then(async () => {
         console.log('Passed:', testResults.passed);
         console.log('Failed:', testResults.failed);
 
+        const resultsDir = path.join(__dirname, 'test-results');
+        fs.mkdirSync(resultsDir, { recursive: true });
         fs.writeFileSync(
-            path.join(__dirname, 'renderer_test_results.json'),
+            path.join(resultsDir, 'renderer_test_results.json'),
             JSON.stringify(testResults, null, 2)
         );
 
         if (testResults.failed > 0) {
             console.error('Some renderer tests failed!');
-            process.exit(1);
+            exitCode = 1;
         } else {
             console.log('All renderer tests passed successfully!');
         }
     } catch (err) {
         console.error('Error running renderer tests:', err);
-        process.exit(1);
+        exitCode = 1;
     } finally {
         if (fs.existsSync(tmpHtmlPath)) {
             fs.unlinkSync(tmpHtmlPath);
         }
-        app.quit();
     }
+    app.exit(exitCode);
 });
 

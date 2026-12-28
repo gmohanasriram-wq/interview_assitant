@@ -1,6 +1,16 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
-const path = require('path');
+// Deterministic mocked Electron test: run via `npm run test:electron`.
+// Isolate all user data/keys in a throwaway temp home so real config is never touched.
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'meetpilot-electron-test-'));
+process.env.USERPROFILE = tmpHome;
+process.env.HOME = tmpHome;
+process.env.APPDATA = tmpHome;
+
+const { app, BrowserWindow, ipcMain } = require('electron');
+app.setPath('userData', path.join(tmpHome, 'userData'));
 
 app.whenReady().then(async () => {
     console.log('[FALLBACK_AUDIT] Initializing test window...');
@@ -13,6 +23,23 @@ app.whenReady().then(async () => {
     });
 
     const storage = require('./src/storage');
+
+    // Hermetic run: seed dummy keys into the isolated temp home and mock the Gemini SDK so
+    // the fallback path is exercised without any real API key or network access.
+    storage.setApiKey('test-gemini-key');
+    storage.setGroqApiKey('test-groq-key');
+    const genai = require('@google/genai');
+    genai.GoogleGenAI = class MockGoogleGenAI {
+        constructor() {
+            this.models = {
+                generateContentStream: async () =>
+                    (async function* () {
+                        yield { text: 'Mocked Gemini fallback answer.' };
+                    })(),
+            };
+        }
+    };
+
     const { initializeNewSession, generateAnswer } = require('./src/utils/gemini');
     const { getTelemetry } = require('./src/utils/telemetry');
 
@@ -221,9 +248,22 @@ app.whenReady().then(async () => {
         // Restore fetch
         global.fetch = originalFetch;
 
-        fs.writeFileSync('./phase3a1_audit_results.json', JSON.stringify(results, null, 2));
-        console.log('\n[FALLBACK_AUDIT] All tests complete. Output saved to phase3a1_audit_results.json');
-        app.quit();
+        const resultsDir = path.join(__dirname, 'test-results');
+        fs.mkdirSync(resultsDir, { recursive: true });
+        fs.writeFileSync(path.join(resultsDir, 'phase3a1_audit_results.json'), JSON.stringify(results, null, 2));
+        console.log('\n[FALLBACK_AUDIT] All tests complete. Output saved to test-results/phase3a1_audit_results.json');
+
+        const failed = Object.entries(results.tests).filter(([name, t]) => {
+            if (name === 'controlled_failure') {
+                return !(t.success === true && t.geminiCalled === true && t.geminiSuccessRecorded === true);
+            }
+            if (typeof t.status === 'string') return t.status !== 'PASS';
+            if (typeof t.success === 'boolean') return !t.success;
+            if (typeof t.pass === 'boolean') return !t.pass;
+            return false;
+        }).length;
+        console.log(`[FALLBACK_AUDIT] Failed checks: ${failed}`);
+        app.exit(failed > 0 ? 1 : 0);
     } catch (auditErr) {
         console.error('[FALLBACK_AUDIT] Fatal test error:', auditErr);
         global.fetch = originalFetch;

@@ -1,5 +1,18 @@
-const { app, BrowserWindow } = require('electron');
+// Deterministic mocked Electron test: run via `npm run test:electron`.
+// Isolate all user data/keys in a throwaway temp home so real config is never touched.
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'meetpilot-electron-test-'));
+process.env.USERPROFILE = tmpHome;
+process.env.HOME = tmpHome;
+process.env.APPDATA = tmpHome;
+// Keep the stalled-request timeout test fast; gemini.js reads this when it is required below.
+process.env.MEETPILOT_GROQ_IDLE_TIMEOUT_MS = '400';
+
+const { app, BrowserWindow } = require('electron');
+app.setPath('userData', path.join(tmpHome, 'userData'));
 
 app.whenReady().then(async () => {
     console.log('[TIMEOUT_TEST] Initializing test window...');
@@ -12,8 +25,48 @@ app.whenReady().then(async () => {
     });
 
     const storage = require('./src/storage');
+
+    // Hermetic run: seed dummy keys into the isolated temp home and mock the Gemini SDK so
+    // the fallback path is exercised without any real API key or network access.
+    storage.setApiKey('test-gemini-key');
+    storage.setGroqApiKey('test-groq-key');
+    const genai = require('@google/genai');
+    genai.GoogleGenAI = class MockGoogleGenAI {
+        constructor() {
+            this.models = {
+                generateContentStream: async () =>
+                    (async function* () {
+                        yield { text: 'Mocked Gemini fallback answer.' };
+                    })(),
+            };
+        }
+    };
+
     const { initializeNewSession, generateAnswer, getCurrentSessionData } = require('./src/utils/gemini');
     const { getTelemetry } = require('./src/utils/telemetry');
+
+    // Minimal successful Groq SSE stream for the queue-release test (no network).
+    const mockGroqSuccess = text => async () => ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: new Map(),
+        body: {
+            getReader: () => {
+                let sent = false;
+                return {
+                    read: async () => {
+                        if (sent) return { done: true, value: undefined };
+                        sent = true;
+                        const payload =
+                            `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n` +
+                            'data: [DONE]\n\n';
+                        return { done: false, value: Buffer.from(payload, 'utf8') };
+                    },
+                };
+            },
+        },
+    });
 
     const testResults = {
         timestamp: new Date().toISOString(),
@@ -36,7 +89,7 @@ app.whenReady().then(async () => {
         // ========================================================
         // TEST 1: GROQ HANGING REQUEST (NEVER RESOLVES) -> TIMEOUT TEST
         // ========================================================
-        console.log('\n--- TEST 1: Simulating Hanging Groq Connection (10s Timeout) ---');
+        console.log('\n--- TEST 1: Simulating Hanging Groq Connection (idle timeout) ---');
         initializeNewSession();
         rendererMessages.length = 0;
 
@@ -113,8 +166,9 @@ app.whenReady().then(async () => {
         // TEST 2: FIFO QUEUE RELEASE VERIFICATION
         // ========================================================
         console.log('\n--- TEST 2: Verifying FIFO Queue Released After Timeout ---');
-        // Immediately dispatch another call without stall to ensure queue is not stuck
-        global.fetch = originalFetch; // restore real fetch
+        // Immediately dispatch another call without stall to ensure queue is not stuck.
+        // Mock a fast, successful Groq stream so the test never touches the network.
+        global.fetch = mockGroqSuccess('Mocked Groq queue-release answer.');
         rendererMessages.length = 0;
 
         const test2Start = Date.now();
@@ -213,9 +267,22 @@ app.whenReady().then(async () => {
         // Restore fetch
         global.fetch = originalFetch;
 
-        fs.writeFileSync('./phase3a1a_test_results.json', JSON.stringify(testResults, null, 2));
-        console.log('\n[TIMEOUT_TEST] All verification tests complete. Output saved to phase3a1a_test_results.json');
-        app.quit();
+        const resultsDir = path.join(__dirname, 'test-results');
+        fs.mkdirSync(resultsDir, { recursive: true });
+        fs.writeFileSync(path.join(resultsDir, 'phase3a1a_test_results.json'), JSON.stringify(testResults, null, 2));
+        console.log('\n[TIMEOUT_TEST] All verification tests complete. Output saved to test-results/phase3a1a_test_results.json');
+
+        const failed = Object.entries(testResults.tests).filter(([, t]) => {
+            if (typeof t.pass === 'boolean') return !t.pass;
+            if (typeof t.success === 'boolean') {
+                if (t.success !== true) return true;
+                if (typeof t.queueUnblocked === 'boolean' && t.queueUnblocked !== true) return true;
+                return false;
+            }
+            return false;
+        }).length;
+        console.log(`[TIMEOUT_TEST] Failed checks: ${failed}`);
+        app.exit(failed > 0 ? 1 : 0);
     } catch (fatalErr) {
         console.error('[TIMEOUT_TEST] Fatal test error:', fatalErr);
         global.fetch = originalFetch;

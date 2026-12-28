@@ -11,7 +11,6 @@ const ALLOWED_INCOMING_CHANNELS = new Set([
     'navigate-next-response',
     'scroll-response-up',
     'scroll-response-down',
-    'clear-sensitive-data',
     'save-session-context',
     'save-conversation-turn',
     'save-screen-analysis',
@@ -97,12 +96,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
         ipcRenderer.invoke('initialize-gemini', apiKey, customPrompt, profile, language),
     initializeLocal: (ollamaHost, ollamaModel, whisperModel, profile, customPrompt) =>
         ipcRenderer.invoke('initialize-local', ollamaHost, ollamaModel, whisperModel, profile, customPrompt),
-    initializeCloud: (token, profile, customPrompt) =>
-        ipcRenderer.invoke('initialize-cloud', token, profile, customPrompt),
     startMacOSAudio: () => ipcRenderer.invoke('start-macos-audio'),
     stopMacOSAudio: () => ipcRenderer.invoke('stop-macos-audio'),
     sendMicAudioContent: data => ipcRenderer.invoke('send-mic-audio-content', data),
     sendAudioContent: data => ipcRenderer.invoke('send-audio-content', data),
+    endAudioStream: () => ipcRenderer.invoke('end-audio-stream'),
     sendImageContent: data => ipcRenderer.invoke('send-image-content', data),
     sendTextMessage: text => ipcRenderer.invoke('send-text-message', text),
     triggerPendingResponse: () => ipcRenderer.invoke('trigger-pending-response'),

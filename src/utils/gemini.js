@@ -10,8 +10,18 @@ const {
 } = require('./prompts');
 const storage = require('../storage');
 const { getAvailableModel, incrementLimitCount, getApiKey, getGroqApiKey, incrementCharUsage, getModelForToday, getPreferences } = storage;
-const { connectCloud, sendCloudAudio, sendCloudText, sendCloudImage, closeCloud, isCloudActive, setOnTurnComplete } = require('./cloud');
 const { getTelemetry } = require('./telemetry');
+
+// Content-bearing logs (transcripts, answers, prompts) are opt-in only
+const DEBUG_CONTENT = process.env.DEBUG_CONTENT === '1';
+function logContent(...args) {
+    if (DEBUG_CONTENT) console.log(...args);
+}
+
+// Groq stream idle timeout (resets on every received chunk)
+const GROQ_IDLE_TIMEOUT_MS = Math.max(20, Number(process.env.MEETPILOT_GROQ_IDLE_TIMEOUT_MS) || 10000);
+// Hard deadline for the Gemini fallback (independent of SDK behavior)
+const GEMINI_FALLBACK_TIMEOUT_MS = Math.max(50, Number(process.env.MEETPILOT_GEMINI_TIMEOUT_MS) || 20000);
 
 // Lazy-loaded to avoid circular dependency (localai.js imports from gemini.js)
 let _localai = null;
@@ -20,7 +30,7 @@ function getLocalAi() {
     return _localai;
 }
 
-// Provider mode: 'byok', 'cloud', or 'local'
+// Provider mode: 'byok' or 'local'
 let currentProviderMode = 'byok';
 
 // Groq conversation history for context
@@ -180,20 +190,20 @@ async function dispatchTranscript(rawTranscript) {
         text = cleanTranscript(`${pendingFragmentBuffer} ${text}`) || text;
         pendingFragmentBuffer = '';
         cancelFragmentGrace();
-        console.log('Stitched fragment into continuation:', text);
+        logContent('Stitched fragment into continuation:', text);
     }
 
     if (isSuspiciousFragment(text)) {
         preemptInFlightFragment(`Preempted by incoming fragment: "${text}"`);
         if (fragmentGraceTimer) clearTimeout(fragmentGraceTimer);
         pendingFragmentBuffer = text;
-        console.log(`Holding possible fragment for ${FRAGMENT_GRACE_MS}ms:`, text);
+        logContent(`Holding possible fragment for ${FRAGMENT_GRACE_MS}ms:`, text);
         fragmentGraceTimer = setTimeout(() => {
             fragmentGraceTimer = null;
             const held = pendingFragmentBuffer;
             pendingFragmentBuffer = '';
             if (!held) return;
-            console.log('Fragment grace expired, dispatching:', held);
+            logContent('Fragment grace expired, dispatching:', held);
             pendingTranscript = held;
             processPendingTranscript().catch(error =>
                 console.error('Error dispatching held fragment:', error)
@@ -224,7 +234,7 @@ async function processPendingTranscript() {
         return { success: false, error: 'Invalid transcript after cleaning' };
     }
 
-    console.log('Final transcript:', cleaned);
+    logContent('Final transcript:', cleaned);
     pendingTranscript = '';
     getTelemetry().onTranscript(cleaned, 'pendingTranscript');
     try {
@@ -245,8 +255,15 @@ let messageBuffer = '';
 let isUserClosing = false;
 let sessionParams = null;
 let reconnectAttempts = 0;
+let sessionGeneration = 0;
 const MAX_RECONNECT_ATTEMPTS = 3;
-const RECONNECT_DELAY = 2000;
+// Read at call time so tests (and diagnostics) can tune the delay without reloading the module.
+function getReconnectDelayMs() {
+    const raw = process.env.MEETPILOT_RECONNECT_DELAY_MS;
+    if (raw === undefined || raw === '') return 2000;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : 2000;
+}
 
 function sendToRenderer(channel, data) {
     if (!BrowserWindow || typeof BrowserWindow.getAllWindows !== 'function') return;
@@ -307,7 +324,7 @@ function saveConversationTurn(transcription, aiResponse) {
     };
 
     conversationHistory.push(conversationTurn);
-    console.log('Saved conversation turn:', conversationTurn);
+    logContent('Saved conversation turn:', conversationTurn);
 
     // Send to renderer to save in IndexedDB
     sendToRenderer('save-conversation-turn', {
@@ -330,7 +347,7 @@ function saveScreenAnalysis(prompt, response, model) {
     };
 
     screenAnalysisHistory.push(analysisEntry);
-    console.log('Saved screen analysis:', analysisEntry);
+    logContent('Saved screen analysis:', analysisEntry);
 
     // Send to renderer to save
     sendToRenderer('save-screen-analysis', {
@@ -392,6 +409,36 @@ function hasGroqKey() {
 
 // Queue promise to sequence concurrent generation requests
 let generateAnswerQueue = Promise.resolve();
+
+/**
+ * Enqueue a generation task on the shared FIFO queue so voice answers and screenshot
+ * answers never interleave. The returned promise resolves/rejects with the task result
+ * while the internal chain stays alive via `.catch(() => {})`.
+ */
+function enqueueGeneration(taskFn) {
+    const previousQueue = generateAnswerQueue;
+    let taskResolve, taskReject;
+    const taskPromise = new Promise((resolve, reject) => {
+        taskResolve = resolve;
+        taskReject = reject;
+    });
+
+    // Update queue chain immediately so subsequent callers wait for this task
+    generateAnswerQueue = taskPromise.catch(() => { });
+
+    return (async () => {
+        // Wait for the prior task in queue to finish (regardless of whether it succeeded or failed)
+        await previousQueue.catch(() => { });
+        try {
+            const result = await taskFn();
+            taskResolve(result);
+            return result;
+        } catch (err) {
+            taskReject(err);
+            throw err;
+        }
+    })();
+}
 
 async function executeGenerateAnswer(prompt, options = {}) {
     const isFragment = options.isFragment !== undefined
@@ -487,27 +534,7 @@ async function generateAnswer(prompt, options = {}) {
     preemptInFlightFragment(`Preempted by incoming prompt: "${prompt.substring(0, 30)}..."`);
 
     // Sequence generations to prevent history interleaving and UI stream collisions
-    const previousQueue = generateAnswerQueue;
-    let taskResolve, taskReject;
-    const taskPromise = new Promise((resolve, reject) => {
-        taskResolve = resolve;
-        taskReject = reject;
-    });
-
-    // Update queue chain immediately so subsequent callers wait for this task
-    generateAnswerQueue = taskPromise.catch(() => { });
-
-    // Wait for the prior task in queue to finish (regardless of whether it succeeded or failed)
-    await previousQueue.catch(() => { });
-
-    try {
-        const result = await executeGenerateAnswer(prompt, options);
-        taskResolve(result);
-        return result;
-    } catch (err) {
-        taskReject(err);
-        throw err;
-    }
+    return enqueueGeneration(() => executeGenerateAnswer(prompt, options));
 }
 
 function trimConversationHistoryForGemma(history, maxChars = 42000) {
@@ -549,7 +576,7 @@ async function sendToGroq(transcription, customSignal = null, customSystemPrompt
         throw new Error('Groq daily limits exhausted');
     }
 
-    console.log(`Sending to Groq (${modelToUse}):`, transcription.substring(0, 100) + '...');
+    logContent(`Sending to Groq (${modelToUse}):`, transcription.substring(0, 100) + '...');
 
     groqConversationHistory.push({
         role: 'user',
@@ -594,16 +621,16 @@ async function sendToGroq(transcription, customSignal = null, customSystemPrompt
     const totalRequestChars = systemChars + historyChars;
     const jsonLength = JSON.stringify(messages).length;
 
-    console.log('========== GROQ REQUEST ==========');
-    console.log('History messages:');
-    console.log(`User messages: ${userCount}`);
-    console.log(`Assistant messages: ${assistantCount}`);
-    console.log('');
-    console.log(`System prompt characters: ${systemChars}`);
-    console.log(`Conversation history characters: ${historyChars}`);
-    console.log(`Total request characters: ${totalRequestChars}`);
-    console.log('');
-    console.log('Message breakdown:');
+    logContent('========== GROQ REQUEST ==========');
+    logContent('History messages:');
+    logContent(`User messages: ${userCount}`);
+    logContent(`Assistant messages: ${assistantCount}`);
+    logContent('');
+    logContent(`System prompt characters: ${systemChars}`);
+    logContent(`Conversation history characters: ${historyChars}`);
+    logContent(`Total request characters: ${totalRequestChars}`);
+    logContent('');
+    logContent('Message breakdown:');
     let userIdx = 1;
     let assistantIdx = 1;
     let systemIdx = 1;
@@ -619,20 +646,56 @@ async function sendToGroq(transcription, customSignal = null, customSystemPrompt
             label = msg.role;
         }
         const len = (msg.content || '').length;
-        console.log(`${label} : ${len} chars`);
+        logContent(`${label} : ${len} chars`);
     });
-    console.log(`JSON.stringify(messages).length: ${jsonLength}`);
-    console.log('=================================');
+    logContent(`JSON.stringify(messages).length: ${jsonLength}`);
+    logContent('=================================');
 
     const groqReqId = 'groq_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
     getTelemetry().onGroqStart(groqReqId, modelToUse, transcription, messages);
 
-    try {
-        const signals = [AbortSignal.timeout(10000)];
-        if (customSignal) {
-            signals.push(customSignal);
+    const idleController = new AbortController();
+    let idleTimer = null;
+    let timedOut = false;
+    const armIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+            timedOut = true;
+            idleController.abort(new Error('Groq response timed out'));
+        }, GROQ_IDLE_TIMEOUT_MS);
+    };
+    const clearIdleTimer = () => {
+        if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
         }
-        const combinedSignal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+    };
+
+    let groqEndRecorded = false;
+    const recordGroqEnd = (success, error, outputChars) => {
+        if (groqEndRecorded) return;
+        groqEndRecorded = true;
+        getTelemetry().onGroqEnd(groqReqId, success, error, outputChars);
+    };
+
+    try {
+        // Arm the idle timer before fetch so the initial request is covered
+        armIdleTimer();
+
+        const combinedSignal = customSignal
+            ? AbortSignal.any([idleController.signal, customSignal])
+            : idleController.signal;
+
+        const requestBody = {
+            model: modelToUse,
+            messages: messages,
+            stream: true,
+            temperature: 0.7,
+            max_tokens: 1024
+        };
+        if (modelToUse.includes('gpt-oss')) {
+            requestBody.reasoning_effort = 'low';
+        }
 
         const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
             method: 'POST',
@@ -640,33 +703,28 @@ async function sendToGroq(transcription, customSignal = null, customSystemPrompt
                 'Authorization': `Bearer ${groqApiKey}`,
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({
-                model: modelToUse,
-                messages: messages,
-                stream: true,
-                temperature: 0.7,
-                max_tokens: 1024
-            }),
+            body: JSON.stringify(requestBody),
             signal: combinedSignal
         });
 
         if (!response.ok) {
             const responseBody = await response.text();
 
-            console.error('Groq API error:', response.status, responseBody);
+            console.error('Groq API error:', response.status);
+            logContent('Groq API error body:', responseBody);
 
             console.log('========== GROQ HTTP ERROR ==========');
             console.log('Status:', response.status);
             console.log('Status Text:', response.statusText);
 
-            console.log('Headers:');
+            logContent('Headers:');
             response.headers.forEach((value, key) => {
-                console.log(`${key}: ${value}`);
+                logContent(`${key}: ${value}`);
             });
 
-            console.log('Body:');
-            console.log(responseBody);
-            console.log('=====================================');
+            logContent('Body:');
+            logContent(responseBody);
+            logContent('=====================================');
 
             sendToRenderer('update-status', `Groq error: ${response.status}`);
             throw new Error(`Groq HTTP ${response.status}: ${responseBody}`);
@@ -681,6 +739,10 @@ async function sendToGroq(transcription, customSignal = null, customSystemPrompt
         while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+
+            // Each chunk received resets the idle timer (slow-but-streaming stays alive,
+            // a hung stream still aborts)
+            armIdleTimer();
 
             sseBuffer += decoder.decode(value, { stream: true });
             const lines = sseBuffer.split('\n');
@@ -714,7 +776,13 @@ async function sendToGroq(transcription, customSignal = null, customSystemPrompt
             }
         }
 
+        clearIdleTimer();
+
         const cleanedResponse = stripThinkingTags(fullText);
+        if (!cleanedResponse) {
+            throw new Error('Empty response from Groq');
+        }
+
         const modelKey = modelToUse.split('/').pop();
 
         const systemPromptChars = systemContent.length;
@@ -724,20 +792,23 @@ async function sendToGroq(transcription, customSignal = null, customSystemPrompt
 
         incrementCharUsage('groq', modelKey, inputChars + outputChars);
 
-        if (cleanedResponse) {
-            groqConversationHistory.push({
-                role: 'assistant',
-                content: cleanedResponse
-            });
-
-            saveConversationTurn(transcription, cleanedResponse);
+        groqConversationHistory.push({
+            role: 'assistant',
+            content: cleanedResponse
+        });
+        if (groqConversationHistory.length > MAX_HISTORY_MESSAGES) {
+            groqConversationHistory = groqConversationHistory.slice(-MAX_HISTORY_MESSAGES);
         }
 
+        saveConversationTurn(transcription, cleanedResponse);
+
         console.log(`Groq response completed (${modelToUse})`);
-        getTelemetry().onGroqEnd(groqReqId, true, null, cleanedResponse.length);
+        recordGroqEnd(true, null, cleanedResponse.length);
         sendToRenderer('update-status', 'Listening...');
 
     } catch (error) {
+        clearIdleTimer();
+
         if (isPreemptionError(error, customSignal)) {
             console.log(`[Preemption] Groq generation aborted (${modelToUse}) for fragment: "${transcription}"`);
             if (groqConversationHistory.length > 0 &&
@@ -746,14 +817,18 @@ async function sendToGroq(transcription, customSignal = null, customSystemPrompt
                 groqConversationHistory.pop();
                 console.log('[Preemption] Rolled back aborted fragment from groqConversationHistory');
             }
-            getTelemetry().onGroqEnd(groqReqId, false, error, 0);
+            recordGroqEnd(false, error, 0);
             throw error;
         }
 
-        getTelemetry().onGroqEnd(groqReqId, false, error, 0);
-        console.error('Error calling Groq API:', error);
-        sendToRenderer('update-status', 'Groq error: ' + error.message);
-        throw error;
+        // A custom (preemption) abort is handled above and must never be reported as a timeout
+        const finalError = timedOut ? new Error('Groq response timed out') : error;
+        recordGroqEnd(false, finalError, 0);
+        console.error('Error calling Groq API:', finalError);
+        sendToRenderer('update-status', 'Groq error: ' + finalError.message);
+        throw finalError;
+    } finally {
+        clearIdleTimer();
     }
 }
 
@@ -769,7 +844,7 @@ async function sendToGemma(transcription, customSystemPrompt = null) {
         throw new Error('Empty transcription');
     }
 
-    console.log('Sending to Gemma:', transcription.substring(0, 100) + '...');
+    logContent('Sending to Gemma:', transcription.substring(0, 100) + '...');
 
     const trimmedUserContent = transcription.trim();
     const lastMsg = groqConversationHistory[groqConversationHistory.length - 1];
@@ -783,6 +858,20 @@ async function sendToGemma(transcription, customSystemPrompt = null) {
     const trimmedHistory = trimConversationHistoryForGemma(groqConversationHistory, 42000);
 
     let geminiReqId;
+    const abortController = new AbortController();
+    let timeoutTimer = null;
+    let rejectTimeout;
+    const timeoutPromise = new Promise((_, reject) => {
+        rejectTimeout = reject;
+    });
+    // Avoid unhandled rejection if the deadline fires after the stream already finished
+    timeoutPromise.catch(() => { });
+    timeoutTimer = setTimeout(() => {
+        const timeoutError = new Error(`Gemini fallback timed out after ${GEMINI_FALLBACK_TIMEOUT_MS}ms`);
+        abortController.abort(timeoutError);
+        rejectTimeout(timeoutError);
+    }, GEMINI_FALLBACK_TIMEOUT_MS);
+
     try {
         const ai = new GoogleGenAI({ apiKey: apiKey });
 
@@ -801,21 +890,28 @@ async function sendToGemma(transcription, customSystemPrompt = null) {
         geminiReqId = 'gemini_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
         getTelemetry().onGeminiFallbackStart(geminiReqId, 'gemini-3.5-flash', transcription, messagesWithSystem);
 
-        const response = await ai.models.generateContentStream({
-            model: 'gemini-3.5-flash',
-            contents: messagesWithSystem,
-            // Fallback answers are conversational and latency-critical; the model's
-            // default hidden reasoning added ~2.4s of TTFT here. 0 disables thinking
-            // (SDK: "0 is DISABLED"), verified accepted by gemini-3.5-flash.
-            config: {
-                thinkingConfig: { thinkingBudget: 0 },
-            },
-        });
+        const response = await Promise.race([
+            ai.models.generateContentStream({
+                model: 'gemini-3.5-flash',
+                contents: messagesWithSystem,
+                // Fallback answers are conversational and latency-critical; the model's
+                // default hidden reasoning added ~2.4s of TTFT here. 0 disables thinking
+                // (SDK: "0 is DISABLED"), verified accepted by gemini-3.5-flash.
+                config: {
+                    thinkingConfig: { thinkingBudget: 0 },
+                    abortSignal: abortController.signal,
+                },
+            }),
+            timeoutPromise,
+        ]);
 
         let fullText = '';
         let isFirst = true;
 
-        for await (const chunk of response) {
+        const iterator = response[Symbol.asyncIterator]();
+        while (true) {
+            const { value: chunk, done } = await Promise.race([iterator.next(), timeoutPromise]);
+            if (done) break;
             getTelemetry().onGeminiChunk(geminiReqId, chunk);
             const chunkText = chunk.text;
             if (chunkText) {
@@ -857,6 +953,11 @@ async function sendToGemma(transcription, customSystemPrompt = null) {
         console.error('Error calling Gemma API:', error);
         sendToRenderer('update-status', 'Gemma error: ' + error.message);
         throw error;
+    } finally {
+        if (timeoutTimer) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
+        }
     }
 }
 
@@ -864,6 +965,13 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
     if (isInitializingSession) {
         console.log('Session initialization already in progress');
         return false;
+    }
+
+    if (!isReconnect) {
+        // New user-initiated session: invalidate stale callbacks/reconnects and clear any
+        // lingering user-closing flag from a previous close.
+        sessionGeneration++;
+        isUserClosing = false;
     }
 
     isInitializingSession = true;
@@ -877,10 +985,11 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
         reconnectAttempts = 0;
     }
 
-    console.log('API Key:', apiKey.substring(0, 10) + '...');
+    // Generation captured by this session's callbacks so stale sessions stay silent
+    const myGeneration = sessionGeneration;
+
     console.log('Profile:', profile);
     console.log('Language:', language);
-    console.log('API Key Empty:', !apiKey || apiKey.trim() === '');
 
     const client = new GoogleGenAI({
         apiKey: apiKey,
@@ -934,11 +1043,17 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                     if (message.serverContent?.inputTranscription?.results) {
                         const formatted = formatSpeakerResults(message.serverContent.inputTranscription.results);
                         currentTranscription += formatted;
+                        if (formatted.trim() !== '') {
+                            // Reconnected session is delivering transcripts again; allow future reconnects
+                            reconnectAttempts = 0;
+                        }
                         getTelemetry().onTranscript(formatted, 'live-speaker-results');
                     } else if (message.serverContent?.inputTranscription?.text) {
                         const text = message.serverContent.inputTranscription.text;
                         if (text.trim() !== '') {
                             currentTranscription += text;
+                            // Reconnected session is delivering transcripts again; allow future reconnects
+                            reconnectAttempts = 0;
                             getTelemetry().onTranscript(text, 'live-input-transcript');
                         }
                     }
@@ -950,7 +1065,7 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                         if (currentTranscription.trim() !== '') {
                             const committed = currentTranscription;
                             currentTranscription = '';
-                            console.log('Committed transcript:', committed);
+                            logContent('Committed transcript:', committed);
                             await dispatchTranscript(committed);
                         }
                         messageBuffer = '';
@@ -965,6 +1080,11 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                     sendToRenderer('update-status', 'Error: ' + e.message);
                 },
                 onclose: function (e) {
+                    // Ignore stale sessions from a previous start/stop generation
+                    if (myGeneration !== sessionGeneration) {
+                        return;
+                    }
+
                     console.log('Session closed:', e.reason);
 
                     // Don't reconnect if user intentionally closed
@@ -1025,6 +1145,13 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
 }
 
 async function attemptReconnect() {
+    // Capture generation up front: any new start/close invalidates this reconnect attempt
+    const generation = sessionGeneration;
+
+    if (!sessionParams) {
+        return false;
+    }
+
     reconnectAttempts++;
     console.log(`Reconnection attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS}`);
 
@@ -1037,16 +1164,34 @@ async function attemptReconnect() {
     sendToRenderer('update-status', `Reconnecting... (${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`);
 
     // Wait before attempting
-    await new Promise(resolve => setTimeout(resolve, RECONNECT_DELAY));
+    await new Promise(resolve => setTimeout(resolve, getReconnectDelayMs()));
+
+    if (generation !== sessionGeneration || !sessionParams) {
+        return false;
+    }
+
+    const params = { ...sessionParams };
 
     try {
         const session = await initializeGeminiSession(
-            sessionParams.apiKey,
-            sessionParams.customPrompt,
-            sessionParams.profile,
-            sessionParams.language,
+            params.apiKey,
+            params.customPrompt,
+            params.profile,
+            params.language,
             true // isReconnect
         );
+
+        // A new start/close happened while connecting: dispose the orphan session silently
+        if (generation !== sessionGeneration || !sessionParams) {
+            if (session) {
+                try {
+                    await session.close();
+                } catch (e) {
+                    // Ignore close errors on stale sessions
+                }
+            }
+            return false;
+        }
 
         if (session && global.geminiSessionRef) {
             global.geminiSessionRef.current = session;
@@ -1063,18 +1208,29 @@ async function attemptReconnect() {
                 }
             }
 
-            // Don't reset reconnectAttempts here - let it reset on next fresh session
+            // Don't reset reconnectAttempts here - let it reset when the reconnected session delivers a transcript
             sendToRenderer('update-status', 'Reconnected! Listening...');
             console.log('Session reconnected successfully');
             return true;
         }
     } catch (error) {
+        if (generation !== sessionGeneration) {
+            return false;
+        }
         console.error(`Reconnection attempt ${reconnectAttempts} failed:`, error);
     }
 
+    if (generation !== sessionGeneration) {
+        return false;
+    }
+
     // If we still have attempts left, try again
-    if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+    if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS && sessionParams) {
         return attemptReconnect();
+    }
+
+    if (!sessionParams) {
+        return false;
     }
 
     // Max attempts reached - notify frontend
@@ -1084,6 +1240,29 @@ async function attemptReconnect() {
     });
     sessionParams = null;
     return false;
+}
+
+/**
+ * Close the active BYOK session and cancel any pending reconnect attempts.
+ * Sets isUserClosing, clears sessionParams, bumps sessionGeneration and resets the fragment guard.
+ */
+async function closeActiveSession() {
+    isUserClosing = true;
+    sessionParams = null;
+    sessionGeneration++;
+    resetFragmentGuard();
+
+    if (global.geminiSessionRef) {
+        const session = global.geminiSessionRef.current;
+        global.geminiSessionRef.current = null;
+        if (session) {
+            try {
+                await session.close();
+            } catch (error) {
+                console.error('Error closing session:', error);
+            }
+        }
+    }
 }
 
 function killExistingSystemAudioDump() {
@@ -1170,9 +1349,7 @@ async function startMacOSAudioCapture(geminiSessionRef) {
 
             const monoChunk = CHANNELS === 2 ? convertStereoToMono(chunk) : chunk;
 
-            if (currentProviderMode === 'cloud') {
-                sendCloudAudio(monoChunk);
-            } else if (currentProviderMode === 'local') {
+            if (currentProviderMode === 'local') {
                 getLocalAi().processLocalAudio(monoChunk);
             } else {
                 const base64Data = monoChunk.toString('base64');
@@ -1258,72 +1435,87 @@ async function sendImageToGeminiHttp(base64Data, prompt) {
     isImageAnalysisInProgress = true;
 
     try {
-        // Get available model based on rate limits
-        const model = getAvailableModel();
+        // Serialize screenshot analysis on the shared FIFO queue so it never overlaps a voice answer
+        return await enqueueGeneration(async () => {
+            // Get available model based on rate limits
+            const model = getAvailableModel();
 
-        const apiKey = getApiKey();
-        if (!apiKey) {
-            return { success: false, error: 'No API key configured' };
-        }
+            const apiKey = getApiKey();
+            if (!apiKey) {
+                return { success: false, error: 'No API key configured' };
+            }
 
-        const effectivePrompt = (prompt && typeof prompt === 'string' && prompt.trim())
-            ? prompt.trim()
-            : 'Briefly describe the key content and questions visible in this screenshot.';
+            const effectivePrompt = (prompt && typeof prompt === 'string' && prompt.trim())
+                ? prompt.trim()
+                : 'Briefly describe the key content and questions visible in this screenshot.';
 
-        let imgReqId;
-        try {
-            const ai = new GoogleGenAI({ apiKey: apiKey });
+            let imgReqId;
+            try {
+                const ai = new GoogleGenAI({ apiKey: apiKey });
 
-            const contents = [
-                {
-                    inlineData: {
-                        mimeType: 'image/jpeg',
-                        data: base64Data,
+                const contents = [
+                    {
+                        inlineData: {
+                            mimeType: 'image/jpeg',
+                            data: base64Data,
+                        },
                     },
-                },
-                { text: effectivePrompt },
-            ];
+                    { text: effectivePrompt },
+                ];
 
-            imgReqId = 'img_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-            getTelemetry().onImageRequestStart(imgReqId, model, effectivePrompt, base64Data);
+                imgReqId = 'img_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+                getTelemetry().onImageRequestStart(imgReqId, model, effectivePrompt, base64Data);
 
-            console.log(`Sending image to ${model} (streaming)...`);
-            const response = await ai.models.generateContentStream({
-                model: model,
-                contents: contents,
-            });
+                console.log(`Sending image to ${model} (streaming)...`);
+                const response = await ai.models.generateContentStream({
+                    model: model,
+                    contents: contents,
+                });
 
-            // Increment count after successful call
-            incrementLimitCount(model);
+                // Increment count after successful call
+                incrementLimitCount(model);
 
-            // Stream the response
-            let fullText = '';
-            let isFirst = true;
-            for await (const chunk of response) {
-                getTelemetry().onGeminiChunk(imgReqId, chunk);
-                const chunkText = chunk.text;
-                if (chunkText) {
-                    fullText += chunkText;
-                    // Send to renderer - new response for first chunk, update for subsequent
-                    sendToRenderer(isFirst ? 'new-response' : 'update-response', fullText);
-                    isFirst = false;
+                // Stream the response
+                let fullText = '';
+                let isFirst = true;
+                for await (const chunk of response) {
+                    getTelemetry().onGeminiChunk(imgReqId, chunk);
+                    const chunkText = chunk.text;
+                    if (chunkText) {
+                        fullText += chunkText;
+                        // Send to renderer - new response for first chunk, update for subsequent
+                        sendToRenderer(isFirst ? 'new-response' : 'update-response', fullText);
+                        isFirst = false;
+                    }
                 }
+
+                console.log(`Image response completed from ${model}`);
+                getTelemetry().onGeminiEnd(imgReqId, true, null, fullText.length);
+
+                // Save screen analysis to history
+                saveScreenAnalysis(effectivePrompt, fullText, model);
+
+                if (fullText.trim()) {
+                    groqConversationHistory.push(
+                        { role: 'user', content: '[Screenshot] ' + effectivePrompt },
+                        { role: 'assistant', content: fullText.trim() }
+                    );
+                    if (groqConversationHistory.length > MAX_HISTORY_MESSAGES) {
+                        groqConversationHistory =
+                            groqConversationHistory.slice(-MAX_HISTORY_MESSAGES);
+                    }
+                    saveConversationTurn('[Screenshot] ' + effectivePrompt, fullText);
+                }
+
+                return { success: true, text: fullText, model: model };
+            } catch (error) {
+                if (imgReqId) {
+                    getTelemetry().onGeminiEnd(imgReqId, false, error, 0);
+                }
+                console.error('Error sending image to Gemini HTTP:', error);
+                return { success: false, error: error.message };
             }
-
-            console.log(`Image response completed from ${model}`);
-            getTelemetry().onGeminiEnd(imgReqId, true, null, fullText.length);
-
-            // Save screen analysis to history
-            saveScreenAnalysis(effectivePrompt, fullText, model);
-
-            return { success: true, text: fullText, model: model };
-        } catch (error) {
-            if (imgReqId) {
-                getTelemetry().onGeminiEnd(imgReqId, false, error, 0);
-            }
-            console.error('Error sending image to Gemini HTTP:', error);
-            return { success: false, error: error.message };
-        }
+        });
     } finally {
         isImageAnalysisInProgress = false;
     }
@@ -1332,25 +1524,6 @@ async function sendImageToGeminiHttp(base64Data, prompt) {
 function setupGeminiIpcHandlers(geminiSessionRef) {
     // Store the geminiSessionRef globally for reconnection access
     global.geminiSessionRef = geminiSessionRef;
-
-    ipcMain.handle('initialize-cloud', async (event, token, profile, userContext) => {
-        try {
-            currentProviderMode = 'cloud';
-            initializeNewSession(profile);
-            setOnTurnComplete((transcription, response) => {
-                saveConversationTurn(transcription, response);
-            });
-            sendToRenderer('session-initializing', true);
-            await connectCloud(token, profile, userContext);
-            sendToRenderer('session-initializing', false);
-            return true;
-        } catch (err) {
-            console.error('[Cloud] Init error:', err);
-            currentProviderMode = 'byok';
-            sendToRenderer('session-initializing', false);
-            return false;
-        }
-    });
 
     ipcMain.handle('initialize-gemini', async (event, apiKey, customPrompt, profile = 'interview', language = 'en-US') => {
         currentProviderMode = 'byok';
@@ -1372,16 +1545,6 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
     });
 
     ipcMain.handle('send-audio-content', async (event, { data, mimeType }) => {
-        if (currentProviderMode === 'cloud') {
-            try {
-                const pcmBuffer = Buffer.from(data, 'base64');
-                sendCloudAudio(pcmBuffer);
-                return { success: true };
-            } catch (error) {
-                console.error('Error sending cloud audio:', error);
-                return { success: false, error: error.message };
-            }
-        }
         if (currentProviderMode === 'local') {
             try {
                 const pcmBuffer = Buffer.from(data, 'base64');
@@ -1411,16 +1574,6 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
 
     // Handle microphone audio on a separate channel
     ipcMain.handle('send-mic-audio-content', async (event, { data, mimeType }) => {
-        if (currentProviderMode === 'cloud') {
-            try {
-                const pcmBuffer = Buffer.from(data, 'base64');
-                sendCloudAudio(pcmBuffer);
-                return { success: true };
-            } catch (error) {
-                console.error('Error sending cloud mic audio:', error);
-                return { success: false, error: error.message };
-            }
-        }
         if (currentProviderMode === 'local') {
             try {
                 const pcmBuffer = Buffer.from(data, 'base64');
@@ -1448,6 +1601,22 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         }
     });
 
+    ipcMain.handle('end-audio-stream', async () => {
+        if (!geminiSessionRef.current) {
+            return { success: false, error: 'No active session' };
+        }
+        if (currentProviderMode !== 'byok') {
+            return { success: false, error: 'Not in BYOK mode' };
+        }
+        try {
+            await geminiSessionRef.current.sendRealtimeInput({ audioStreamEnd: true });
+            return { success: true };
+        } catch (error) {
+            console.error('Error ending audio stream:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
     ipcMain.handle('send-image-content', async (event, { data, prompt }) => {
         try {
             if (!data || typeof data !== 'string') {
@@ -1463,14 +1632,6 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             }
 
             process.stdout.write('!');
-
-            if (currentProviderMode === 'cloud') {
-                const sent = sendCloudImage(data);
-                if (!sent) {
-                    return { success: false, error: 'Cloud connection not active' };
-                }
-                return { success: true, model: 'cloud' };
-            }
 
             if (currentProviderMode === 'local') {
                 const result = await getLocalAi().sendLocalImage(data, prompt);
@@ -1491,20 +1652,9 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             return { success: false, error: 'Invalid text message' };
         }
 
-        if (currentProviderMode === 'cloud') {
-            try {
-                console.log('Sending text to cloud:', text);
-                sendCloudText(text.trim());
-                return { success: true };
-            } catch (error) {
-                console.error('Error sending cloud text:', error);
-                return { success: false, error: error.message };
-            }
-        }
-
         if (currentProviderMode === 'local') {
             try {
-                console.log('Sending text to local Ollama:', text);
+                logContent('Sending text to local Ollama:', text);
                 return await getLocalAi().sendLocalText(text.trim());
             } catch (error) {
                 console.error('Error sending local text:', error);
@@ -1513,7 +1663,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         }
 
         try {
-            console.log('Sending text message:', text);
+            logContent('Sending text message:', text);
             getTelemetry().onTextMessage(text);
 
             await generateAnswer(text.trim());
@@ -1555,28 +1705,14 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         try {
             stopMacOSAudioCapture();
 
-            if (currentProviderMode === 'cloud') {
-                closeCloud();
-                currentProviderMode = 'byok';
-                return { success: true };
-            }
-
             if (currentProviderMode === 'local') {
                 getLocalAi().closeLocalSession();
                 currentProviderMode = 'byok';
                 return { success: true };
             }
 
-            // Set flag to prevent reconnection attempts
-            isUserClosing = true;
-            sessionParams = null;
-            resetFragmentGuard();
-
-            // Cleanup session
-            if (geminiSessionRef.current) {
-                await geminiSessionRef.current.close();
-                geminiSessionRef.current = null;
-            }
+            // Close the active BYOK session (sets isUserClosing, clears params, cancels reconnects)
+            await closeActiveSession();
 
             return { success: true };
         } catch (error) {
@@ -1627,7 +1763,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             return { success: false, error: 'Invalid transcript after cleaning' };
         }
 
-        console.log('Final transcript:', cleaned);
+        logContent('Final transcript:', cleaned);
         pendingTranscript = '';
         try {
             await generateAnswer(cleaned);
@@ -1670,4 +1806,7 @@ module.exports = {
     getLastClassificationTelemetry,
     executeGenerateAnswer,
     sendToGroq,
+    // Audit fixes: reconnect cancellation, queue access
+    closeActiveSession,
+    enqueueGeneration,
 };

@@ -1,9 +1,35 @@
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 
-// Target file for persisting telemetry baseline
-const TELEMETRY_FILE = path.join(__dirname, '../../telemetry_baseline.json');
+// Telemetry is OPT-IN. When disabled, in-memory counters still work identically,
+// but nothing is written to disk (and no directory is created).
+function isTelemetryEnabled() {
+    if (process.env.MEETPILOT_TELEMETRY === '1') return true;
+    try {
+        const prefs = require('../storage').getPreferences();
+        return Boolean(prefs && prefs.telemetryEnabled === true);
+    } catch (err) {
+        return false;
+    }
+}
+
+// Resolve the telemetry persistence path lazily so plain-Node runs and Electron
+// runs both work without touching the user's real data when disabled.
+function getTelemetryFilePath() {
+    // Electron: store in the per-user data directory alongside other app data.
+    try {
+        const electron = require('electron');
+        if (electron && electron.app && typeof electron.app.getPath === 'function') {
+            const userData = electron.app.getPath('userData');
+            if (userData) return path.join(userData, 'telemetry.json');
+        }
+    } catch (err) {
+        // Not running under Electron (plain Node) or app is unavailable.
+    }
+    return path.join(os.homedir(), '.meetpilot', 'telemetry.json');
+}
 
 // Fingerprint helper: 16-char SHA-256 (preserves privacy, no plain text stored)
 function fingerprint(text) {
@@ -59,7 +85,10 @@ class TelemetryCollector {
         };
 
         this.flushTimer = null;
-        this.startPeriodicFlush();
+        // Only start periodic disk persistence when telemetry is explicitly enabled.
+        if (isTelemetryEnabled()) {
+            this.startPeriodicFlush();
+        }
     }
 
     _measure(fn) {
@@ -416,10 +445,14 @@ class TelemetryCollector {
     }
 
     flushNow() {
+        // No-op when telemetry is disabled: no directory creation, no disk write.
+        if (!isTelemetryEnabled()) return;
         this._measure(() => {
             const data = this.getBaselineReportData();
             try {
-                fs.writeFileSync(TELEMETRY_FILE, JSON.stringify(data, null, 2), 'utf8');
+                const filePath = getTelemetryFilePath();
+                fs.mkdirSync(path.dirname(filePath), { recursive: true });
+                fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
             } catch (err) {
                 this.overhead.errors.push(`Flush error: ${err.message}`);
             }
@@ -470,6 +503,6 @@ function getTelemetry() {
 
 module.exports = {
     getTelemetry,
-    fingerprint
+    fingerprint,
+    isTelemetryEnabled
 };
-

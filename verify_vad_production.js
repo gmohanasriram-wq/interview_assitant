@@ -1,4 +1,8 @@
 /**
+ * LIVE TEST — opens a real Gemini Live session and calls Groq using the user's real
+ * API keys/network. Do NOT run via `npm test` or `npm run test:electron`; run only
+ * with `npm run test:live`. Intentionally does NOT isolate the home directory.
+ *
  * Phase 3B-3 VAD fix — production-path verification (READ-ONLY w.r.t. source).
  *
  * Unlike test_vad_experiment.js (which REPLICATES the Live config), this probe
@@ -19,7 +23,7 @@ const { app, BrowserWindow } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
-const WAV = path.join(__dirname, 'diag_speech_long.wav');
+const WAV = path.join(__dirname, 'test', 'fixtures', 'diag_speech_long.wav');
 const SAMPLE_RATE = 24000;
 const CHUNK_MS = 100;
 const BYTES_PER_CHUNK = (SAMPLE_RATE * 2 * CHUNK_MS) / 1000;
@@ -138,12 +142,18 @@ app.whenReady().then(async () => {
 
         const allPass = Object.values(results.checks).every(c => c.pass);
         console.log(`\n=== ${allPass ? 'ALL CHECKS PASSED' : 'SOME CHECKS FAILED'} ===`);
-        fs.writeFileSync('./verify_vad_production_results.json', JSON.stringify(results, null, 2));
+        const resultsDir = path.join(__dirname, 'test-results');
+        fs.mkdirSync(resultsDir, { recursive: true });
+        fs.writeFileSync(path.join(resultsDir, 'verify_vad_production_results.json'), JSON.stringify(results, null, 2));
         try { session.close(); } catch { /* ignore */ }
         app.exit(allPass ? 0 : 1);
     } catch (err) {
         console.error('FATAL:', err);
-        fs.writeFileSync('./verify_vad_production_results.json', JSON.stringify(results, null, 2));
+        try {
+            const resultsDir = path.join(__dirname, 'test-results');
+            fs.mkdirSync(resultsDir, { recursive: true });
+            fs.writeFileSync(path.join(resultsDir, 'verify_vad_production_results.json'), JSON.stringify(results, null, 2));
+        } catch { /* ignore */ }
         app.exit(1);
     }
 });

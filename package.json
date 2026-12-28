@@ -9,7 +9,10 @@
         "package": "electron-forge package",
         "make": "electron-forge make",
         "publish": "electron-forge publish",
-        "lint": "echo \"No linting configured\""
+        "lint": "echo \"No linting configured\"",
+        "test": "node scripts/run-tests.js",
+        "test:electron": "node scripts/run-tests.js --electron",
+        "test:live": "node scripts/run-tests.js --live"
     },
     "keywords": [
         "meetpilot ai",
@@ -27,7 +30,6 @@
     "dependencies": {
         "@google/genai": "^2.10.0",
         "@huggingface/transformers": "^3.8.1",
-        "dompurify": "^3.4.15",
         "electron-squirrel-startup": "^1.0.1",
         "ollama": "^0.6.3",
         "ws": "^8.19.0"
@@ -43,6 +45,6 @@
         "@electron-forge/plugin-fuses": "^7.8.1",
         "@electron/fuses": "^1.8.0",
         "@reforged/maker-appimage": "^5.0.0",
-        "electron": "^30.0.5"
+        "electron": "^45.8.2"
     }
 }

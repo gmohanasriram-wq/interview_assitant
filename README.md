@@ -16,7 +16,7 @@ Designed specifically for live spoken interaction, MeetPilot AI prioritizes spee
 - **Preemptible Fragment Generation**: In-flight generation triggered by incomplete speech fragments is aborted immediately via `AbortController` when a complete question arrives.
 - **FIFO Generation Queue**: Concurrency serialization queue prevents race conditions, interleaved responses, and UI collision.
 - **Transparent Always-On-Top Overlay**: Unobtrusive, click-through capable desktop overlay built with Lit web components and styled markdown rendering.
-- **Privacy-Preserving Telemetry**: Structured latency and classification telemetry with SHA-256 fingerprinting that excludes candidate resume content and sensitive system prompts.
+- **Opt-In, Privacy-Preserving Telemetry**: Structured latency and classification telemetry with SHA-256 fingerprinting. Disabled by default; enable it under **Settings > Privacy & Data**. When enabled it is stored locally in `telemetry.json` inside the Electron userData folder and excludes transcript content, candidate resume content, and sensitive system prompts (only fingerprints, lengths, timings, and counts are recorded).
 
 ---
 
@@ -43,14 +43,14 @@ flowchart TD
 
     subgraph Generation["Dual-Provider Generation Engine"]
         Compose --> BaseCandidate["Authoritative Base Prompt<br/>+ Candidate Context"]
-        BaseCandidate --> Groq["Groq Primary<br/>openai/gpt-oss-120b (10s Timeout)"]
+        BaseCandidate --> Groq["Groq Primary<br/>openai/gpt-oss-120b (Idle Timeout)"]
         Groq -- On Failure / Timeout / 429 --> GeminiFallback["Gemini Fallback<br/>gemini-3.5-flash (Thinking: 0)"]
     end
 
     subgraph Output["Desktop Presentation"]
-        Groq -- SSE Token Stream --> ThrottledIPC["Throttled IPC Batcher"]
-        GeminiFallback -- Text Stream --> ThrottledIPC
-        ThrottledIPC --> UI["Lit Desktop Overlay<br/>(AssistantView.js)"]
+        Groq -- SSE Token Stream --> DirectIPC["Direct Streaming IPC<br/>(per chunk)"]
+        GeminiFallback -- Text Stream --> DirectIPC
+        DirectIPC --> UI["Lit Desktop Overlay<br/>(AssistantView.js)"]
     end
 
     subgraph TelemetrySub["Observability"]
@@ -65,7 +65,7 @@ flowchart TD
 | **Audio Listener** | Google Gemini Live API | Listens to incoming audio chunks via WebSockets. Configured with a system instruction to remain silent (audio output disabled) and act strictly as an STT engine. |
 | **Pipeline Manager** | Node.js / Electron Main | Coordinates VAD events, holds fragments, manages the FIFO execution chain, and tracks quotas. |
 | **Question Classifier** | Regex Rule Engine (`prompts.js`) | Evaluates questions and conversation history synchronously in $< 0.01\text{ms}$ with zero external API calls. |
-| **Primary Generator** | Groq Cloud API | Generates real-time interview answers via streaming chat completions with an enforced 10-second timeout. |
+| **Primary Generator** | Groq Cloud API | Generates real-time interview answers via streaming chat completions with a configurable idle timeout (default 10 seconds). |
 | **Fallback Generator** | Google Gemini API (`@google/genai`) | Serves as an immediate hot fallback if Groq encounters timeouts, rate limits, or HTTP errors. Thinking budget is explicitly set to 0 to prevent latency penalties. |
 | **Overlay UI** | Electron Renderer + Lit | Renders syntax-highlighted markdown into a transparent, movable, always-on-top window. |
 
@@ -129,8 +129,8 @@ MeetPilot AI has been hardened through extensive performance and reliability pha
 5. **FIFO Queue Concurrency Serialization**  
    All generation requests are chained through a persistent `generateAnswerQueue` promise chain. This guarantees that rapid speech bursts or multiple transcript events never trigger interleaved LLM calls or scramble the streaming UI.
 
-6. **10-Second Groq Timeout & Hot Fallback**  
-   Groq API requests are wrapped with `AbortSignal.timeout(10000)`. If Groq fails or times out, the pipeline seamlessly dispatches the exact same adaptive prompt to Gemini HTTP (`gemini-3.5-flash`).
+6. **Configurable Groq Idle Timeout & Hot Fallback**  
+   Groq API requests use an idle timeout (default 10 seconds, configurable via the `MEETPILOT_GROQ_IDLE_TIMEOUT_MS` environment variable) that aborts requests which stop making progress. If Groq fails or times out, the pipeline seamlessly dispatches the exact same adaptive prompt to Gemini HTTP (`gemini-3.5-flash`).
 
 7. **Gemini Fallback Thinking Suppression**  
    Fallback calls to `gemini-3.5-flash` explicitly configure `thinkingBudget: 0`. This eliminates internal reasoning token delays and ensures fast Time-To-First-Token during failover.
@@ -138,11 +138,11 @@ MeetPilot AI has been hardened through extensive performance and reliability pha
 8. **Daily Quota Management & Model Rotation**  
    Character consumption is tracked daily in `limits.json`. The engine rotates automatically from `openai/gpt-oss-120b` (1.5M characters/day) down to `openai/gpt-oss-20b` (600K characters/day) before gracefully falling back.
 
-9. **Renderer Streaming Batching**  
-   High-frequency token streams from Groq SSE are batched before dispatching over Electron IPC to prevent rendering thread congestion and maintain a smooth 60fps UI.
+9. **Direct Streaming IPC**  
+   Each streamed chunk from Groq SSE (and from the Gemini fallback) is sent directly over Electron IPC to the overlay as it arrives; the renderer coalesces UI updates with `requestAnimationFrame` to keep rendering smooth.
 
-10. **Structured, Privacy-Preserving Telemetry**  
-    The telemetry collector tracks TTFT, token counts, request durations, and classification signals. Transcripts are hashed using SHA-256 fingerprints, and sensitive candidate profiles, resumes, and API keys are strictly excluded from telemetry payloads.
+10. **Opt-In, Structured, Privacy-Preserving Telemetry**  
+    The telemetry collector tracks TTFT, token counts, request durations, and classification signals. It is opt-in (enable under **Settings > Privacy & Data**; also `MEETPILOT_TELEMETRY=1` for development). When enabled, data is written locally every couple of seconds to `telemetry.json` in the Electron `userData` folder (or `~/.meetpilot/telemetry.json` in plain Node). Transcripts are hashed using SHA-256 fingerprints; no transcript content is stored — only fingerprints, lengths, timings, and counts.
 
 ---
 
@@ -157,8 +157,7 @@ meetpilot-ai/
 │   ├── audioUtils.js                # System audio capture and format conversion
 │   ├── components/
 │   │   ├── app/
-│   │   │   ├── CheatingDaddyApp.js  # Root Lit application container
-│   │   │   └── AppHeader.js         # Window controls, profile selector, status badge
+│   │   │   └── CheatingDaddyApp.js  # Root Lit application container
 │   │   └── views/
 │   │       ├── AssistantView.js     # Live streaming transcript and answer view
 │   │       ├── CustomizeView.js     # System prompt, profile, and search preferences
@@ -167,18 +166,22 @@ meetpilot-ai/
 │   └── utils/
 │       ├── gemini.js                # Core pipeline: Gemini Live, FIFO, preemption, generation
 │       ├── prompts.js               # Classifier, adaptive strategies, prompt builder
-│       ├── telemetry.js             # Latency measurement, token estimation, event logging
-│       ├── cloud.js                 # Gemini Live WebSocket client management
+│       ├── telemetry.js             # Opt-in latency measurement, token estimation, event logging
 │       ├── localai.js               # Local Ollama & Whisper fallback support
 │       └── window.js                # Desktop overlay positioning & window state
+├── scripts/
+│   └── run-tests.js                 # Test runner: npm test / test:electron / test:live
 ├── test_interview_classifier.js     # Phase 4.1: 57-case deterministic classification suite
 ├── test_adaptive_strategies.js      # Phase 4.2: 52-case adaptive strategy and schema suite
 ├── test_phase4_3_adaptive_pipeline.js# Phase 4.3: Live pipeline wiring & parity suite
 ├── test_preemptible_fragment.js     # Fragment preemption & FIFO cancellation tests
 ├── test_short_fragment_guard.js     # Fragment grace buffer & continuation stitching tests
-├── test_timeout_fallback.js         # 10s Groq timeout & Gemini fallback tests
+├── test_timeout_fallback.js         # Configurable Groq idle timeout & Gemini fallback tests
 ├── test_quota_model_selection.js    # Quota limits and model rotation tests
-├── verify_vad_production.js         # Production VAD parameter verification
+├── verify_vad_production.js         # LIVE production VAD verification (real keys/network)
+├── test/fixtures/diag_speech_long.wav # Audio fixture for verify_vad_production.js
+├── docs/phase-reports/              # Phase investigation reports, audit results, and logs
+├── test-results/                    # Test result JSON output (gitignored)
 ├── package.json                     # Project manifest and dependencies
 └── README.md
 ```
@@ -236,8 +239,8 @@ npm run make
 
 | Shortcut | Description |
 |---|---|
-| **`Space (Hold)`** | Push-to-Talk: Stream microphone audio to Gemini Live |
-| **`Space (Release)`** | Commit utterance: Finalize transcript and generate answer |
+| **`Space (Hold)`** | Push-to-talk: streams microphone audio to Gemini Live |
+| **`Space (Release)`** | Sends end-of-audio (`audioStreamEnd`) to Gemini Live so the server commits the utterance and an answer is generated (relies on Gemini Live automatic activity detection) |
 | **`Ctrl` / `Cmd` + `Arrow Keys`** | Move overlay window across screens |
 | **`Ctrl` / `Cmd` + `M`** | Toggle click-through mode (ignore mouse clicks) |
 | **`Ctrl` / `Cmd` + `\`** | Close overlay / Return to main view |
@@ -247,39 +250,42 @@ npm run make
 
 ## Testing & Verification
 
-The repository contains automated test suites verifying each component of the pipeline:
+The repository contains automated test suites verifying each component of the pipeline. Test result JSON files are written to the gitignored `test-results/` directory.
 
-### Running Node-Based Tests
+### `npm test` — Plain-Node Suites
 
-```bash
-# 1. Interview Question Classifier (57 test cases)
-node test_interview_classifier.js
-
-# 2. Adaptive Response Strategy Templates (52 test cases)
-node test_adaptive_strategies.js
-
-# 3. Live Pipeline Wiring & Telemetry Parity (12 test cases)
-node test_phase4_3_adaptive_pipeline.js
-
-# 4. Storage Quota Accounting & Migration (18 test cases)
-node test_quota_model_selection.js
-```
-
-### Running Electron-Dependent Integration Tests
+Runs sequentially with a fresh temporary `USERPROFILE`/`HOME` per run so real user config is never touched:
 
 ```bash
-# 5. Preemptible Fragment Abort & Immediate FIFO Release (15 test cases)
-npx electron test_preemptible_fragment.js
-
-# 6. Short Fragment Guard & Continuation Stitching
-npx electron test_short_fragment_guard.js
-
-# 7. Groq 10-Second Timeout & Gemini HTTP Fallback (5 test cases)
-npx electron test_timeout_fallback.js
-
-# 8. Production VAD Configuration Verification
-npx electron verify_vad_production.js
+npm test
+# equivalent: node scripts/run-tests.js
 ```
+
+Suites: `test_adaptive_strategies.js`, `test_interview_classifier.js`, `test_phase4_3_adaptive_pipeline.js`, `test_phase5_hardening.js`, `test_quota_model_selection.js` (and `test_audit_fixes.js` when present).
+
+### `npm run test:electron` — Deterministic Electron Suites
+
+Runs the mocked Electron suites sequentially with an isolated temporary home and Electron `userData` directory:
+
+```bash
+npm run test:electron
+# equivalent: node scripts/run-tests.js --electron
+```
+
+Suites: `test_fallback_audit.js`, `test_phase3a1b_verify.js`, `test_preemptible_fragment.js`, `test_renderer_optimization.js`, `test_short_fragment_guard.js`, `test_timeout_fallback.js`.
+
+### `npm run test:live` — Live Integration Tests (Real Keys/Network)
+
+⚠️ These hit real Groq and Gemini APIs using your real saved API keys and network connection; they intentionally do not isolate your home directory and may consume API quota:
+
+```bash
+npm run test:live
+# equivalent: node scripts/run-tests.js --live
+```
+
+Suites: `test_baseline_controlled.js`, `verify_vad_production.js` (uses the fixture at `test/fixtures/diag_speech_long.wav`).
+
+Historical phase investigation reports, audit results, and logs are archived under `docs/phase-reports/`.
 
 ---
 

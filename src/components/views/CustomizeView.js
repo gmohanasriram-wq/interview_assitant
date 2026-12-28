@@ -182,6 +182,7 @@ export class CustomizeView extends LitElement {
         layoutMode: { type: String },
         keybinds: { type: Object },
         googleSearchEnabled: { type: Boolean },
+        telemetryEnabled: { type: Boolean },
         backgroundTransparency: { type: Number },
         fontSize: { type: Number },
         theme: { type: String },
@@ -207,6 +208,7 @@ export class CustomizeView extends LitElement {
         this.onImageQualityChange = () => { };
         this.onLayoutModeChange = () => { };
         this.googleSearchEnabled = true;
+        this.telemetryEnabled = false;
         this.isClearing = false;
         this.isRestoring = false;
         this.clearStatusMessage = '';
@@ -227,8 +229,10 @@ export class CustomizeView extends LitElement {
         try {
             const [prefs, keybinds] = await Promise.all([cheatingDaddy.storage.getPreferences(), cheatingDaddy.storage.getKeybinds()]);
             this.googleSearchEnabled = prefs.googleSearchEnabled ?? true;
+            this.telemetryEnabled = prefs.telemetryEnabled === true;
             this.backgroundTransparency = prefs.backgroundTransparency ?? 0.8;
-            this.fontSize = prefs.fontSize ?? 20;
+            const n = Number(prefs.fontSize);
+            this.fontSize = Number.isFinite(n) ? Math.min(48, Math.max(10, n)) : 20;
             this.audioMode = prefs.audioMode ?? 'speaker_only';
             this.customPrompt = prefs.customPrompt ?? '';
             this.theme = prefs.theme ?? 'dark';
@@ -323,9 +327,10 @@ export class CustomizeView extends LitElement {
     }
 
     async saveKeybinds() {
-        await cheatingDaddy.storage.setKeybinds(this.keybinds);
+        const merged = { ...this.getDefaultKeybinds(), ...this.keybinds };
+        await cheatingDaddy.storage.setKeybinds(merged);
         if (window.electronAPI) {
-            window.electronAPI.updateKeybinds(this.keybinds);
+            window.electronAPI.updateKeybinds(merged);
         }
     }
 
@@ -377,6 +382,13 @@ export class CustomizeView extends LitElement {
                 console.error('Failed to notify main process:', error);
             }
         }
+        this.requestUpdate();
+    }
+
+    async handleTelemetryToggle(e) {
+        const enabled = e.target.checked;
+        await cheatingDaddy.storage.updatePreference('telemetryEnabled', enabled);
+        this.telemetryEnabled = enabled;
         this.requestUpdate();
     }
 
@@ -486,6 +498,7 @@ export class CustomizeView extends LitElement {
                 fontSize: 20,
                 backgroundTransparency: 0.8,
                 googleSearchEnabled: false,
+                telemetryEnabled: false,
                 theme: 'dark',
             };
             for (const [key, value] of Object.entries(defaults)) {
@@ -507,6 +520,7 @@ export class CustomizeView extends LitElement {
             this.fontSize = defaults.fontSize;
             this.backgroundTransparency = defaults.backgroundTransparency;
             this.googleSearchEnabled = defaults.googleSearchEnabled;
+            this.telemetryEnabled = defaults.telemetryEnabled;
             this.customPrompt = defaults.customPrompt;
             this.theme = defaults.theme;
 
@@ -533,6 +547,10 @@ export class CustomizeView extends LitElement {
     }
 
     async clearLocalData() {
+        const confirmed = window.confirm(
+            'Delete all local data?\n\nThis permanently removes your API keys, preferences, keybinds and conversation history. This cannot be undone.'
+        );
+        if (!confirmed) return;
         if (this.isClearing) return;
         this.isClearing = true;
         this.clearStatusMessage = '';
@@ -682,6 +700,15 @@ export class CustomizeView extends LitElement {
         return html`
             <section class="surface danger-surface">
                 <div class="surface-title danger">Privacy and Data</div>
+                <label class="toggle-row" style="margin-bottom: var(--space-sm);">
+                    <input
+                        type="checkbox"
+                        class="toggle-input"
+                        .checked=${this.telemetryEnabled}
+                        @change=${this.handleTelemetryToggle}
+                    />
+                    <span class="toggle-label">Share anonymous latency diagnostics (saved locally in your app data folder)</span>
+                </label>
                 <div style="display:flex;gap:var(--space-sm);flex-wrap:wrap;">
                     <button class="danger-button" @click=${this.restoreAllSettings} ?disabled=${this.isRestoring}>
                         ${this.isRestoring ? 'Restoring...' : 'Restore all settings'}

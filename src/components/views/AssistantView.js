@@ -318,6 +318,7 @@ export class AssistantView extends LitElement {
         this.isAnalyzing = false;
         this._animFrame = null;
         this._renderRafId = null;
+        this._analyzeFallbackTimer = null;
     }
 
     getProfileNames() {
@@ -346,45 +347,26 @@ export class AssistantView extends LitElement {
                     gfm: true,
                 });
                 let rendered = window.marked.parse(content);
-                // wrapWordsInSpans bypassed: word animation is inactive, eliminating DOMParser recursion on every chunk
+                // Word animation is inactive, so skip DOM word-wrapping (avoids DOMParser work on every chunk)
                 if (typeof window !== 'undefined' && window.DOMPurify) {
                     rendered = window.DOMPurify.sanitize(rendered);
                 }
                 return rendered;
             } catch (error) {
                 console.warn('Error parsing markdown:', error);
-                return content;
+                return this.escapeHtml(content);
             }
         }
-        return content;
+        return this.escapeHtml(content);
     }
 
-    wrapWordsInSpans(html) {
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(html, 'text/html');
-        const tagsToSkip = ['PRE'];
-
-        function wrap(node) {
-            if (node.nodeType === Node.TEXT_NODE && node.textContent.trim() && !tagsToSkip.includes(node.parentNode.tagName)) {
-                const words = node.textContent.split(/(\s+)/);
-                const frag = document.createDocumentFragment();
-                words.forEach(word => {
-                    if (word.trim()) {
-                        const span = document.createElement('span');
-                        span.setAttribute('data-word', '');
-                        span.textContent = word;
-                        frag.appendChild(span);
-                    } else {
-                        frag.appendChild(document.createTextNode(word));
-                    }
-                });
-                node.parentNode.replaceChild(frag, node);
-            } else if (node.nodeType === Node.ELEMENT_NODE && !tagsToSkip.includes(node.tagName)) {
-                Array.from(node.childNodes).forEach(wrap);
-            }
-        }
-        Array.from(doc.body.childNodes).forEach(wrap);
-        return doc.body.innerHTML;
+    escapeHtml(text) {
+        return String(text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 
     navigateToPreviousResponse() {
@@ -445,6 +427,7 @@ export class AssistantView extends LitElement {
 
     disconnectedCallback() {
         super.disconnectedCallback();
+        this._clearAnalyzeFallbackTimer();
         this._stopWaveformAnimation();
         if (this._renderRafId) {
             const caf = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
@@ -478,10 +461,27 @@ export class AssistantView extends LitElement {
 
     async handleScreenAnswer() {
         if (this.isAnalyzing) return;
-        if (window.captureManualScreenshot) {
-            this.isAnalyzing = true;
-            this._responseCountWhenStarted = this.responses.length;
-            window.captureManualScreenshot();
+        if (typeof window === 'undefined' || typeof window.captureManualScreenshot !== 'function') return;
+        this.isAnalyzing = true;
+        this._responseCountWhenStarted = this.responses.length;
+        this._clearAnalyzeFallbackTimer();
+        this._analyzeFallbackTimer = setTimeout(() => {
+            this._analyzeFallbackTimer = null;
+            this.isAnalyzing = false;
+        }, 45000);
+        try {
+            const ok = await window.captureManualScreenshot();
+            if (!ok) this.isAnalyzing = false;
+        } catch (error) {
+            console.warn('Screen analysis failed to start:', error);
+            this.isAnalyzing = false;
+        }
+    }
+
+    _clearAnalyzeFallbackTimer() {
+        if (this._analyzeFallbackTimer) {
+            clearTimeout(this._analyzeFallbackTimer);
+            this._analyzeFallbackTimer = null;
         }
     }
 
@@ -657,6 +657,7 @@ export class AssistantView extends LitElement {
 
         if (changedProperties.has('responses') && this.isAnalyzing) {
             if (this.responses.length > this._responseCountWhenStarted) {
+                this._clearAnalyzeFallbackTimer();
                 this.isAnalyzing = false;
             }
         }

@@ -147,15 +147,18 @@ function arrayBufferToBase64(buffer) {
 
 async function initializeGemini(profile = 'interview', language = 'en-US') {
     const apiKey = await storage.getApiKey();
-    if (apiKey) {
-        const prefs = await storage.getPreferences();
-        const success = await window.electronAPI.initializeGemini(apiKey, prefs.customPrompt || '', profile, language);
-        if (success) {
-            cheatingDaddy.setStatus('Live');
-        } else {
-            cheatingDaddy.setStatus('error');
-        }
+    if (!apiKey) {
+        cheatingDaddy.setStatus('error');
+        return false;
     }
+    const prefs = await storage.getPreferences();
+    const success = await window.electronAPI.initializeGemini(apiKey, prefs.customPrompt || '', profile, language);
+    if (success) {
+        cheatingDaddy.setStatus('Live');
+        return true;
+    }
+    cheatingDaddy.setStatus('error');
+    return false;
 }
 
 async function initializeLocal(profile = 'interview') {
@@ -175,25 +178,6 @@ async function initializeLocal(profile = 'interview') {
     }
 }
 
-async function initializeCloud(profile = 'interview') {
-    const creds = await storage.getCredentials();
-    const token = creds.cloudToken;
-    if (!token || !token.trim()) {
-        cheatingDaddy.setStatus('error');
-        return false;
-    }
-
-    const prefs = await storage.getPreferences();
-    const success = await window.electronAPI.initializeCloud(token, profile, prefs.customPrompt || '');
-    if (success) {
-        cheatingDaddy.setStatus('Live');
-        return true;
-    } else {
-        cheatingDaddy.setStatus('error');
-        return false;
-    }
-}
-
 // Listen for status updates
 if (typeof window !== 'undefined' && window.electronAPI && typeof window.electronAPI.on === 'function') {
     window.electronAPI.on('update-status', status => {
@@ -202,23 +186,48 @@ if (typeof window !== 'undefined' && window.electronAPI && typeof window.electro
     });
 }
 
+async function startMicrophoneCapture(platformLabel) {
+    try {
+        const micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                sampleRate: SAMPLE_RATE,
+                channelCount: 1,
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+            },
+            video: false,
+        });
+        console.log(`${platformLabel} microphone capture started`);
+        setupLinuxMicProcessing(micStream);
+    } catch (micError) {
+        console.warn(`Failed to get microphone access on ${platformLabel}:`, micError);
+    }
+}
+
 async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'medium') {
     // Store the image quality for manual screenshots
     currentImageQuality = imageQuality;
 
+    // Stop any streams left over from a previous session before starting new ones
+    stopCapture();
+
     // Refresh preferences cache
     await loadPreferencesCache();
-    const audioMode = preferencesCache.audioMode || 'speaker_only';
+    const requestedMode = preferencesCache.audioMode || 'speaker_only';
+    const audioMode = ['speaker_only', 'mic_only', 'both'].includes(requestedMode) ? requestedMode : 'speaker_only';
+    const wantsSystemAudio = audioMode === 'speaker_only' || audioMode === 'both';
+    const wantsMic = audioMode === 'mic_only' || audioMode === 'both';
 
     try {
         if (isMacOS) {
-            // On macOS, use SystemAudioDump for audio and getDisplayMedia for screen
-            console.log('Starting macOS capture with SystemAudioDump...');
-
-            // Start macOS audio capture
-            const audioResult = await window.electronAPI.startMacOSAudio();
-            if (!audioResult.success) {
-                throw new Error('Failed to start macOS audio capture: ' + audioResult.error);
+            // On macOS, SystemAudioDump provides system audio and getDisplayMedia provides the screen.
+            if (wantsSystemAudio) {
+                console.log('Starting macOS system audio capture with SystemAudioDump...');
+                const audioResult = await window.electronAPI.startMacOSAudio();
+                if (!audioResult || !audioResult.success) {
+                    throw new Error('Failed to start macOS audio capture: ' + (audioResult && audioResult.error ? audioResult.error : 'unknown error'));
+                }
             }
 
             // Get screen capture for screenshots
@@ -231,51 +240,41 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
                 audio: false, // Don't use browser audio on macOS
             });
 
-            console.log('macOS screen capture started - audio handled by SystemAudioDump');
+            console.log('macOS screen capture started');
 
-            if (audioMode === 'mic_only' || audioMode === 'both') {
-                let micStream = null;
-                try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
-                        audio: {
-                            sampleRate: SAMPLE_RATE,
-                            channelCount: 1,
-                            echoCancellation: true,
-                            noiseSuppression: true,
-                            autoGainControl: true,
-                        },
-                        video: false,
-                    });
-                    console.log('macOS microphone capture started');
-                    setupLinuxMicProcessing(micStream);
-                } catch (micError) {
-                    console.warn('Failed to get microphone access on macOS:', micError);
-                }
+            if (wantsMic) {
+                await startMicrophoneCapture('macOS');
             }
         } else if (isLinux) {
-            // Linux - use display media for screen capture and try to get system audio
+            // Linux - use display media for screen capture; only request system audio when the mode includes it.
             try {
-                // First try to get system audio via getDisplayMedia (works on newer browsers)
                 mediaStream = await navigator.mediaDevices.getDisplayMedia({
                     video: {
                         frameRate: 1,
                         width: { ideal: 1920 },
                         height: { ideal: 1080 },
                     },
-                    audio: {
-                        sampleRate: SAMPLE_RATE,
-                        channelCount: 1,
-                        echoCancellation: false, // Don't cancel system audio
-                        noiseSuppression: false,
-                        autoGainControl: false,
-                    },
+                    audio: wantsSystemAudio
+                        ? {
+                              sampleRate: SAMPLE_RATE,
+                              channelCount: 1,
+                              echoCancellation: false, // Don't cancel system audio
+                              noiseSuppression: false,
+                              autoGainControl: false,
+                          }
+                        : false,
                 });
 
-                console.log('Linux system audio capture via getDisplayMedia succeeded');
-
-                // Setup audio processing for Linux system audio
-                setupLinuxSystemAudioProcessing();
+                if (wantsSystemAudio && mediaStream.getAudioTracks().length > 0) {
+                    console.log('Linux system audio capture via getDisplayMedia succeeded');
+                    setupLinuxSystemAudioProcessing();
+                } else if (wantsSystemAudio) {
+                    console.warn('Linux display capture returned no system audio track');
+                }
             } catch (systemAudioError) {
+                if (!wantsSystemAudio) {
+                    throw systemAudioError;
+                }
                 console.warn('System audio via getDisplayMedia failed, trying screen-only capture:', systemAudioError);
 
                 // Fallback to screen-only capture
@@ -289,86 +288,56 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
                 });
             }
 
-            // Additionally get microphone input for Linux based on audio mode
-            if (audioMode === 'mic_only' || audioMode === 'both') {
-                let micStream = null;
-                try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
-                        audio: {
-                            sampleRate: SAMPLE_RATE,
-                            channelCount: 1,
-                            echoCancellation: true,
-                            noiseSuppression: true,
-                            autoGainControl: true,
-                        },
-                        video: false,
-                    });
-
-                    console.log('Linux microphone capture started');
-
-                    // Setup audio processing for microphone on Linux
-                    setupLinuxMicProcessing(micStream);
-                } catch (micError) {
-                    console.warn('Failed to get microphone access on Linux:', micError);
-                    // Continue without microphone if permission denied
-                }
+            if (wantsMic) {
+                await startMicrophoneCapture('Linux');
             }
 
-            console.log('Linux capture started - system audio:', mediaStream.getAudioTracks().length > 0, 'microphone mode:', audioMode);
+            console.log('Linux capture started - audio mode:', audioMode, 'system audio tracks:', mediaStream.getAudioTracks().length);
         } else {
-            // Windows - use display media with loopback for system audio
+            // Windows - use display media with loopback for system audio, but only when the mode asks for it.
             mediaStream = await navigator.mediaDevices.getDisplayMedia({
                 video: {
                     frameRate: 1,
                     width: { ideal: 1920 },
                     height: { ideal: 1080 },
                 },
-                audio: {
-                    sampleRate: SAMPLE_RATE,
-                    channelCount: 1,
-                    echoCancellation: true,
-                    noiseSuppression: true,
-                    autoGainControl: true,
-                },
+                audio: wantsSystemAudio
+                    ? {
+                          sampleRate: SAMPLE_RATE,
+                          channelCount: 1,
+                          echoCancellation: true,
+                          noiseSuppression: true,
+                          autoGainControl: true,
+                      }
+                    : false,
             });
 
-            console.log('Windows capture started with loopback audio');
+            if (wantsSystemAudio) {
+                console.log('Windows capture started with loopback audio');
+                setupWindowsLoopbackProcessing();
+            }
 
-            // Setup audio processing for Windows loopback audio only
-            setupWindowsLoopbackProcessing();
-
-            if (audioMode === 'mic_only' || audioMode === 'both') {
-                let micStream = null;
-                try {
-                    micStream = await navigator.mediaDevices.getUserMedia({
-                        audio: {
-                            sampleRate: SAMPLE_RATE,
-                            channelCount: 1,
-                            echoCancellation: true,
-                            noiseSuppression: true,
-                            autoGainControl: true,
-                        },
-                        video: false,
-                    });
-                    console.log('Windows microphone capture started');
-                    setupLinuxMicProcessing(micStream);
-                } catch (micError) {
-                    console.warn('Failed to get microphone access on Windows:', micError);
-                }
+            if (wantsMic) {
+                await startMicrophoneCapture('Windows');
             }
         }
 
         console.log('MediaStream obtained:', {
             hasVideo: mediaStream.getVideoTracks().length > 0,
             hasAudio: mediaStream.getAudioTracks().length > 0,
+            audioMode,
             videoTrack: mediaStream.getVideoTracks()[0]?.getSettings(),
         });
 
         // Manual mode only - screenshots captured on demand via shortcut
         console.log('Manual mode enabled - screenshots will be captured on demand only');
+        return true;
     } catch (err) {
         console.error('Error starting capture:', err);
         cheatingDaddy.setStatus('error');
+        // Clean up any partially started streams/processes so nothing keeps running
+        stopCapture();
+        return false;
     }
 }
 
@@ -477,126 +446,18 @@ function setupWindowsLoopbackProcessing() {
     muteGain.connect(audioContext.destination);
 }
 
-async function captureScreenshot(imageQuality = 'medium', isManual = false) {
-    if (isCapturingScreenshot) {
-        console.log('Screenshot capture already in progress, skipping');
-        return;
-    }
-    isCapturingScreenshot = true;
-
-    try {
-        console.log(`Capturing ${isManual ? 'manual' : 'automated'} screenshot...`);
-        if (!mediaStream) return;
-
-        // Lazy init of video element
-        if (!hiddenVideo) {
-            hiddenVideo = document.createElement('video');
-            hiddenVideo.srcObject = mediaStream;
-            hiddenVideo.muted = true;
-            hiddenVideo.playsInline = true;
-            await hiddenVideo.play();
-
-            await new Promise(resolve => {
-                if (hiddenVideo.readyState >= 2) return resolve();
-                hiddenVideo.onloadedmetadata = () => resolve();
-            });
-
-            offscreenCanvas = document.createElement('canvas');
-            offscreenCanvas.width = hiddenVideo.videoWidth;
-            offscreenCanvas.height = hiddenVideo.videoHeight;
-            offscreenContext = offscreenCanvas.getContext('2d');
-        }
-
-        // Check if video is ready
-        if (hiddenVideo.readyState < 2) {
-            console.warn('Video not ready yet, skipping screenshot');
-            return;
-        }
-
-        // Downscale to max 1280px wide for optimal token usage and transfer speed
-        const MAX_WIDTH = 1280;
-        const srcW = hiddenVideo.videoWidth;
-        const srcH = hiddenVideo.videoHeight;
-        let destW = srcW;
-        let destH = srcH;
-        if (srcW > MAX_WIDTH) {
-            destW = MAX_WIDTH;
-            destH = Math.round(srcH * (MAX_WIDTH / srcW));
-        }
-        offscreenCanvas.width = destW;
-        offscreenCanvas.height = destH;
-        offscreenContext.drawImage(hiddenVideo, 0, 0, destW, destH);
-
-        // Check if image was drawn properly by sampling a pixel
-        const imageData = offscreenContext.getImageData(0, 0, 1, 1);
-        const isBlank = imageData.data.every((value, index) => {
-            return index === 3 ? true : value === 0;
-        });
-
-        if (isBlank) {
-            console.warn('Screenshot appears to be blank/black');
-        }
-
-        let qualityValue;
-        switch (imageQuality) {
-            case 'high':
-                qualityValue = 0.85;
-                break;
-            case 'medium':
-                qualityValue = 0.6;
-                break;
-            case 'low':
-                qualityValue = 0.4;
-                break;
-            default:
-                qualityValue = 0.6;
-        }
-
-        offscreenCanvas.toBlob(
-            async blob => {
-                if (!blob) {
-                    console.error('Failed to create blob from canvas');
-                    return;
-                }
-
-                const reader = new FileReader();
-                reader.onloadend = async () => {
-                    const base64data = reader.result.split(',')[1];
-
-                    if (!base64data || base64data.length < 100) {
-                        console.error('Invalid base64 data generated');
-                        return;
-                    }
-
-                    const result = await window.electronAPI.sendImageContent({
-                        data: base64data,
-                    });
-
-                    if (result.success) {
-                        console.log(`Image sent successfully (${destW}x${destH})`);
-                    } else {
-                        console.error('Failed to send image:', result.error);
-                    }
-                };
-                reader.readAsDataURL(blob);
-            },
-            'image/jpeg',
-            qualityValue
-        );
-    } finally {
-        isCapturingScreenshot = false;
-    }
-}
-
 const MANUAL_SCREENSHOT_PROMPT = `Help me on this page, give me the answer no bs, complete answer.
 So if its a code question, give me the approach in few bullet points, then the entire code. Also if theres anything else i need to know, tell me.
 If its a question about the website, give me the answer no bs, complete answer.
 If its a mcq question, give me the answer no bs, complete answer.`;
 
+// Resolves true when the screenshot was sent and the image request completed successfully,
+// false when it could not run or failed. The caller (AssistantView) uses this to clear its
+// "Analyze Screen" busy state.
 async function captureManualScreenshot(imageQuality = null) {
     if (isCapturingScreenshot) {
         console.log('Screenshot capture already in progress, skipping');
-        return;
+        return false;
     }
     isCapturingScreenshot = true;
 
@@ -606,7 +467,7 @@ async function captureManualScreenshot(imageQuality = null) {
 
         if (!mediaStream) {
             console.error('No media stream available');
-            return;
+            return false;
         }
 
         // Lazy init of video element
@@ -631,7 +492,7 @@ async function captureManualScreenshot(imageQuality = null) {
         // Check if video is ready
         if (hiddenVideo.readyState < 2) {
             console.warn('Video not ready yet, skipping screenshot');
-            return;
+            return false;
         }
 
         // Downscale to max 1280px wide for faster transfer — vision models don't need 4K
@@ -663,42 +524,50 @@ async function captureManualScreenshot(imageQuality = null) {
                 qualityValue = 0.6;
         }
 
-        offscreenCanvas.toBlob(
-            async blob => {
-                if (!blob) {
-                    console.error('Failed to create blob from canvas');
-                    return;
-                }
+        const blob = await new Promise(resolve => {
+            offscreenCanvas.toBlob(resolve, 'image/jpeg', qualityValue);
+        });
+        if (!blob) {
+            console.error('Failed to create blob from canvas');
+            return false;
+        }
 
-                const reader = new FileReader();
-                reader.onloadend = async () => {
-                    const base64data = reader.result.split(',')[1];
+        const base64data = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+                const result = typeof reader.result === 'string' ? reader.result : '';
+                resolve(result.split(',')[1] || '');
+            };
+            reader.onerror = () => reject(reader.error || new Error('Failed to read screenshot blob'));
+            reader.readAsDataURL(blob);
+        });
 
-                    if (!base64data || base64data.length < 100) {
-                        console.error('Invalid base64 data generated');
-                        return;
-                    }
+        if (!base64data || base64data.length < 100) {
+            console.error('Invalid base64 data generated');
+            return false;
+        }
 
-                    console.log(`Sending image: ${destW}x${destH}, ~${Math.round(base64data.length / 1024)}KB`);
+        console.log(`Sending image: ${destW}x${destH}, ~${Math.round(base64data.length / 1024)}KB`);
 
-                    // Send image with prompt to HTTP API (response streams via IPC events)
-                    const result = await window.electronAPI.sendImageContent({
-                        data: base64data,
-                        prompt: MANUAL_SCREENSHOT_PROMPT,
-                    });
+        // Send image with prompt to HTTP API (response streams via IPC events)
+        const result = await window.electronAPI.sendImageContent({
+            data: base64data,
+            prompt: MANUAL_SCREENSHOT_PROMPT,
+        });
 
-                    if (result.success) {
-                        console.log(`Image response completed from ${result.model}`);
-                    } else {
-                        console.error('Failed to get image response:', result.error);
-                        cheatingDaddy.addNewResponse(`Error: ${result.error}`);
-                    }
-                };
-                reader.readAsDataURL(blob);
-            },
-            'image/jpeg',
-            qualityValue
-        );
+        if (result && result.success) {
+            console.log(`Image response completed from ${result.model}`);
+            return true;
+        } else {
+            const errorMessage = (result && result.error) || 'Unknown error';
+            console.error('Failed to get image response:', errorMessage);
+            cheatingDaddy.addNewResponse(`Error: ${errorMessage}`);
+            return false;
+        }
+    } catch (error) {
+        console.error('Manual screenshot failed:', error);
+        cheatingDaddy.addNewResponse(`Error: ${error && error.message ? error.message : 'Screenshot failed'}`);
+        return false;
     } finally {
         isCapturingScreenshot = false;
     }
@@ -820,12 +689,6 @@ if (typeof window !== 'undefined' && window.electronAPI && typeof window.electro
         } catch (error) {
             console.error('Error saving screen analysis:', error);
         }
-    });
-
-    // Listen for emergency erase command from main process
-    window.electronAPI.on('clear-sensitive-data', async () => {
-        console.log('Clearing all data...');
-        await storage.clearAll();
     });
 }
 
@@ -1087,7 +950,6 @@ const cheatingDaddy = {
 
     // Core functionality
     initializeGemini,
-    initializeCloud,
     initializeLocal,
     startCapture,
     stopCapture,
@@ -1167,6 +1029,32 @@ if (typeof window !== 'undefined') {
     window.cheatingDaddy = cheatingDaddy;
 }
 
+// Ends push-to-talk: tells the main process the mic stream ended (so Gemini Live commits the
+// utterance) and then asks for any already-pending transcript to be answered.
+async function finishPushToTalk(reason) {
+    if (!isPushToTalk) return;
+    isPushToTalk = false;
+    console.log(`PTT end (${reason})`);
+
+    if (typeof window === 'undefined' || !window.electronAPI) return;
+
+    if (typeof window.electronAPI.endAudioStream === 'function') {
+        try {
+            await window.electronAPI.endAudioStream();
+        } catch (err) {
+            console.error('Failed to end audio stream:', err);
+        }
+    }
+
+    if (typeof window.electronAPI.triggerPendingResponse === 'function') {
+        try {
+            await window.electronAPI.triggerPendingResponse();
+        } catch (err) {
+            console.error('Failed to trigger pending response:', err);
+        }
+    }
+}
+
 function initSpaceKeyLogging() {
     if (typeof document === 'undefined') return;
 
@@ -1185,34 +1073,26 @@ function initSpaceKeyLogging() {
             if (isEditableTarget(e)) {
                 return;
             }
-            if (!isPushToTalk) {
-                return;
-            }
-            isPushToTalk = false;
-            console.log('SPACE UP');
-            // Trigger pending transcript processing
-            if (typeof window !== 'undefined' && window.electronAPI && typeof window.electronAPI.triggerPendingResponse === 'function') {
-                window.electronAPI.triggerPendingResponse().catch(err => {
-                    console.error('Failed to trigger pending response:', err);
-                });
-            }
+            finishPushToTalk('space up').catch(err => {
+                console.error('Failed to finish push-to-talk:', err);
+            });
         }
     });
 
-    // Reset push-to-talk if window blurs or focus enters an editable target
+    // End push-to-talk if the window blurs or focus enters an editable target
     if (typeof window !== 'undefined') {
         window.addEventListener('blur', () => {
-            if (isPushToTalk) {
-                isPushToTalk = false;
-                console.log('PTT reset on window blur');
-            }
+            finishPushToTalk('window blur').catch(err => {
+                console.error('Failed to finish push-to-talk on blur:', err);
+            });
         });
     }
 
     document.addEventListener('focusin', e => {
         if (isPushToTalk && isEditableTarget(e)) {
-            isPushToTalk = false;
-            console.log('PTT reset on editable focusin');
+            finishPushToTalk('editable focus').catch(err => {
+                console.error('Failed to finish push-to-talk on focusin:', err);
+            });
         }
     });
 }

@@ -9,6 +9,31 @@ module.exports = {
         extraResource: ['./src/assets/SystemAudioDump'],
         name: 'Cheating Daddy',
         icon: 'src/assets/logo',
+        // Exclude development-only artifacts from the packaged app.
+        // Electron Packager matches these regexes against paths starting with '/'.
+        ignore: [
+            /^\/test_/,
+            /^\/verify_/,
+            /^\/scripts($|\/)/,
+            /^\/docs($|\/)/,
+            /^\/test-results($|\/)/,
+            /^\/PHASE_/,
+            /^\/phase.*\.json$/,
+            /^\/.*_results\.json$/,
+            /^\/.*\.log$/,
+            /^\/.*\.wav$/,
+            /^\/telemetry_baseline\.json$/,
+            /^\/\.claude/,
+            /^\/AGENTS\.md$/,
+            /^\/AGENT_A_CODING_CONTEXT\.md$/,
+            /^\/README\.md$/,
+            /^\/out($|\/)/,
+            /^\/\.gitignore$/,
+            /^\/\.prettier/,
+            /^\/preemptible_/,
+            /^\/quota_/,
+            /^\/renderer_test/,
+        ],
         // use `security find-identity -v -p codesigning` to find your identity
         // for macos signing
         // also fuck apple

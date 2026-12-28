@@ -5,7 +5,6 @@ if (require('electron-squirrel-startup')) {
 const { app, BrowserWindow, shell, ipcMain, globalShortcut } = require('electron');
 const { createWindow, updateGlobalShortcuts } = require('./utils/window');
 const { setupGeminiIpcHandlers, stopMacOSAudioCapture, sendToRenderer } = require('./utils/gemini');
-const { closeCloud } = require('./utils/cloud');
 const storage = require('./storage');
 
 const geminiSessionRef = { current: null };
@@ -13,9 +12,6 @@ let mainWindow = null;
 
 function cleanupResources() {
     stopMacOSAudioCapture();
-    try {
-        closeCloud();
-    } catch (_) {}
     try {
         globalShortcut.unregisterAll();
     } catch (_) {}
@@ -78,7 +74,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:set-config', async (event, config) => {
         try {
-            storage.setConfig(config);
+            const ok = storage.setConfig(config);
+            if (ok === false) throw new Error('Failed to save config');
             return { success: true };
         } catch (error) {
             console.error('Error setting config:', error);
@@ -88,7 +85,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:update-config', async (event, key, value) => {
         try {
-            storage.updateConfig(key, value);
+            const ok = storage.updateConfig(key, value);
+            if (ok === false) throw new Error('Failed to update config');
             return { success: true };
         } catch (error) {
             console.error('Error updating config:', error);
@@ -108,7 +106,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:set-credentials', async (event, credentials) => {
         try {
-            storage.setCredentials(credentials);
+            const ok = storage.setCredentials(credentials);
+            if (ok === false) throw new Error('Failed to save credentials');
             return { success: true };
         } catch (error) {
             console.error('Error setting credentials:', error);
@@ -127,7 +126,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:set-api-key', async (event, apiKey) => {
         try {
-            storage.setApiKey(apiKey);
+            const ok = storage.setApiKey(apiKey);
+            if (ok === false) throw new Error('Failed to save API key');
             return { success: true };
         } catch (error) {
             console.error('Error setting API key:', error);
@@ -146,7 +146,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:set-groq-api-key', async (event, groqApiKey) => {
         try {
-            storage.setGroqApiKey(groqApiKey);
+            const ok = storage.setGroqApiKey(groqApiKey);
+            if (ok === false) throw new Error('Failed to save Groq API key');
             return { success: true };
         } catch (error) {
             console.error('Error setting Groq API key:', error);
@@ -166,7 +167,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:set-preferences', async (event, preferences) => {
         try {
-            storage.setPreferences(preferences);
+            const ok = storage.setPreferences(preferences);
+            if (ok === false) throw new Error('Failed to save preferences');
             return { success: true };
         } catch (error) {
             console.error('Error setting preferences:', error);
@@ -176,7 +178,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:update-preference', async (event, key, value) => {
         try {
-            storage.updatePreference(key, value);
+            const ok = storage.updatePreference(key, value);
+            if (ok === false) throw new Error('Failed to save preference');
             return { success: true };
         } catch (error) {
             console.error('Error updating preference:', error);
@@ -196,7 +199,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:set-keybinds', async (event, keybinds) => {
         try {
-            storage.setKeybinds(keybinds);
+            const ok = storage.setKeybinds(keybinds);
+            if (ok === false) throw new Error('Failed to save keybinds');
             return { success: true };
         } catch (error) {
             console.error('Error setting keybinds:', error);
@@ -225,7 +229,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:save-session', async (event, sessionId, data) => {
         try {
-            storage.saveSession(sessionId, data);
+            const ok = storage.saveSession(sessionId, data);
+            if (ok === false) throw new Error('Failed to save session');
             return { success: true };
         } catch (error) {
             console.error('Error saving session:', error);
@@ -235,7 +240,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:delete-session', async (event, sessionId) => {
         try {
-            storage.deleteSession(sessionId);
+            const ok = storage.deleteSession(sessionId);
+            if (ok === false) throw new Error('Failed to delete session');
             return { success: true };
         } catch (error) {
             console.error('Error deleting session:', error);
@@ -245,7 +251,8 @@ function setupStorageIpcHandlers() {
 
     ipcMain.handle('storage:delete-all-sessions', async () => {
         try {
-            storage.deleteAllSessions();
+            const ok = storage.deleteAllSessions();
+            if (ok === false) throw new Error('Failed to delete all sessions');
             return { success: true };
         } catch (error) {
             console.error('Error deleting all sessions:', error);

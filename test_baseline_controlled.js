@@ -1,3 +1,8 @@
+/**
+ * LIVE TEST — hits real Groq and Gemini APIs using the user's real API keys/config.
+ * Do NOT run via `npm test` or `npm run test:electron`; run only with `npm run test:live`.
+ * Unlike the deterministic suites, this test intentionally does NOT isolate the home directory.
+ */
 const { app, BrowserWindow, ipcMain, globalShortcut, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -326,8 +331,10 @@ app.whenReady().then(async () => {
 
         auditResults.measurements = telemetryBaseline;
 
+        const resultsDir = path.join(__dirname, 'test-results');
+        fs.mkdirSync(resultsDir, { recursive: true });
         fs.writeFileSync(
-            path.join(__dirname, 'phase1_audit_results.json'),
+            path.join(resultsDir, 'phase1_audit_results.json'),
             JSON.stringify(auditResults, null, 2),
             'utf8'
         );

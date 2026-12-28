@@ -59,18 +59,18 @@ function createWindow(sendToRenderer, geminiSessionRef) {
         return { action: 'deny' };
     });
 
-    // Prevent untrusted in-app navigation
+    // Block every in-app navigation; route valid external links to the system browser
     mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+        event.preventDefault();
         try {
             const parsed = new URL(navigationUrl);
-            if (parsed.protocol !== 'file:') {
-                event.preventDefault();
-                if (['http:', 'https:'].includes(parsed.protocol)) {
-                    shell.openExternal(navigationUrl);
-                }
+            if (['http:', 'https:'].includes(parsed.protocol)) {
+                Promise.resolve(shell.openExternal(navigationUrl)).catch(error => {
+                    console.error('Failed to open external URL:', navigationUrl, error);
+                });
             }
         } catch (e) {
-            event.preventDefault();
+            console.error('Blocked invalid navigation URL:', navigationUrl, e);
         }
     });
 
@@ -101,14 +101,9 @@ function createWindow(sendToRenderer, geminiSessionRef) {
     // After window is created, initialize keybinds
     mainWindow.webContents.once('dom-ready', () => {
         setTimeout(() => {
-            const defaultKeybinds = getDefaultKeybinds();
-            let keybinds = defaultKeybinds;
-
-            // Load keybinds from storage
+            // Load keybinds from storage, merged over defaults
             const savedKeybinds = storage.getKeybinds();
-            if (savedKeybinds) {
-                keybinds = { ...defaultKeybinds, ...savedKeybinds };
-            }
+            const keybinds = mergeKeybinds(savedKeybinds);
 
             updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessionRef);
         }, 150);
@@ -125,8 +120,8 @@ function createWindow(sendToRenderer, geminiSessionRef) {
     return mainWindow;
 }
 
-function getDefaultKeybinds() {
-    const isMac = process.platform === 'darwin';
+function getDefaultKeybinds(platform = process.platform) {
+    const isMac = platform === 'darwin';
     return {
         moveUp: isMac ? 'Alt+Up' : 'Ctrl+Up',
         moveDown: isMac ? 'Alt+Down' : 'Ctrl+Down',
@@ -139,8 +134,16 @@ function getDefaultKeybinds() {
         nextResponse: isMac ? 'Cmd+]' : 'Ctrl+]',
         scrollUp: isMac ? 'Cmd+Shift+Up' : 'Ctrl+Shift+Up',
         scrollDown: isMac ? 'Cmd+Shift+Down' : 'Ctrl+Shift+Down',
-        emergencyErase: isMac ? 'Cmd+Shift+E' : 'Ctrl+Shift+E',
     };
+}
+
+// Merge saved keybinds over platform defaults; defaults stay authoritative for missing keys
+// and retired actions (e.g. emergencyErase) are always dropped.
+function mergeKeybinds(keybinds, platform = process.platform) {
+    const defaults = getDefaultKeybinds(platform);
+    const supplied = keybinds && typeof keybinds === 'object' ? { ...keybinds } : {};
+    delete supplied.emergencyErase;
+    return { ...defaults, ...supplied };
 }
 
 function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessionRef) {
@@ -302,33 +305,6 @@ function updateGlobalShortcuts(keybinds, mainWindow, sendToRenderer, geminiSessi
             console.error(`Failed to register scrollDown (${keybinds.scrollDown}):`, error);
         }
     }
-
-    // Register emergency erase shortcut
-    if (keybinds.emergencyErase) {
-        try {
-            globalShortcut.register(keybinds.emergencyErase, () => {
-                console.log('Emergency Erase triggered!');
-                if (mainWindow && !mainWindow.isDestroyed()) {
-                    mainWindow.hide();
-
-                    if (geminiSessionRef.current) {
-                        geminiSessionRef.current.close();
-                        geminiSessionRef.current = null;
-                    }
-
-                    sendToRenderer('clear-sensitive-data');
-
-                    setTimeout(() => {
-                        const { app } = require('electron');
-                        app.quit();
-                    }, 300);
-                }
-            });
-            console.log(`Registered emergencyErase: ${keybinds.emergencyErase}`);
-        } catch (error) {
-            console.error(`Failed to register emergencyErase (${keybinds.emergencyErase}):`, error);
-        }
-    }
 }
 
 function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
@@ -352,9 +328,14 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
     });
 
     ipcMain.on('update-keybinds', (event, newKeybinds) => {
+        const merged = mergeKeybinds(newKeybinds);
+        try {
+            storage.setKeybinds(merged);
+        } catch (e) {
+            console.error('Failed to save keybinds:', e);
+        }
         if (!mainWindow.isDestroyed()) {
-            storage.setKeybinds(newKeybinds);
-            updateGlobalShortcuts(newKeybinds, mainWindow, sendToRenderer, geminiSessionRef);
+            updateGlobalShortcuts(merged, mainWindow, sendToRenderer, geminiSessionRef);
         }
     });
 
@@ -380,6 +361,7 @@ function setupWindowIpcHandlers(mainWindow, sendToRenderer, geminiSessionRef) {
 module.exports = {
     createWindow,
     getDefaultKeybinds,
+    mergeKeybinds,
     updateGlobalShortcuts,
     setupWindowIpcHandlers,
 };

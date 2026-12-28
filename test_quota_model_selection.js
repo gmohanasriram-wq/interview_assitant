@@ -201,7 +201,9 @@ try {
 results.passed = passed;
 results.failed = failed;
 results.isolatedConfigDir = getConfigDir();
-fs.writeFileSync(path.join(__dirname, 'quota_selection_test_results.json'), JSON.stringify(results, null, 2));
+const resultsDir = path.join(__dirname, 'test-results');
+fs.mkdirSync(resultsDir, { recursive: true });
+fs.writeFileSync(path.join(resultsDir, 'quota_selection_test_results.json'), JSON.stringify(results, null, 2));
 
 console.log(`\n=== ${passed} passed, ${failed} failed ===`);
 console.log(`  isolated dir: ${results.isolatedConfigDir}`);

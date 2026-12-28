@@ -43,66 +43,6 @@ export class MainView extends LitElement {
             margin-bottom: var(--space-md);
         }
 
-        /* ── Cloud promo card ── */
-
-        .cloud-promo {
-            position: relative;
-            overflow: hidden;
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-            padding: 14px 16px;
-            border-radius: var(--radius-md);
-            border: 1px solid rgba(59, 130, 246, 0.45);
-            background: linear-gradient(135deg, rgba(59, 130, 246, 0.12) 0%, rgba(139, 92, 246, 0.09) 100%);
-            cursor: pointer;
-            transition: border-color 0.2s, background 0.2s;
-        }
-
-        .cloud-promo:hover {
-            border-color: rgba(59, 130, 246, 0.65);
-            background: linear-gradient(135deg, rgba(59, 130, 246, 0.16) 0%, rgba(139, 92, 246, 0.12) 100%);
-            box-shadow: 0 0 20px rgba(59, 130, 246, 0.15), 0 0 40px rgba(139, 92, 246, 0.08);
-        }
-
-        .cloud-promo-glow {
-            position: absolute;
-            top: -40%;
-            right: -20%;
-            width: 120px;
-            height: 120px;
-            background: radial-gradient(circle, rgba(59, 130, 246, 0.15) 0%, transparent 70%);
-            pointer-events: none;
-        }
-
-        .cloud-promo-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-        }
-
-        .cloud-promo-title {
-            font-size: var(--font-size-sm);
-            font-weight: var(--font-weight-semibold);
-            color: var(--text-primary);
-        }
-
-        .cloud-promo-arrow {
-            color: var(--accent);
-            font-size: 16px;
-            transition: transform 0.2s;
-        }
-
-        .cloud-promo:hover .cloud-promo-arrow {
-            transform: translateX(2px);
-        }
-
-        .cloud-promo-desc {
-            font-size: var(--font-size-xs);
-            color: var(--text-secondary);
-            line-height: var(--line-height);
-        }
-
         /* ── Form controls ── */
 
         .form-group {
@@ -170,6 +110,14 @@ export class MainView extends LitElement {
             color: var(--text-muted);
         }
 
+        .form-error {
+            color: var(--danger, #ef4444);
+            font-size: 12px;
+            line-height: 1.4;
+            margin-top: 8px;
+            text-align: center;
+        }
+
         .form-hint a, .form-hint span.link {
             color: var(--accent);
             text-decoration: none;
@@ -217,26 +165,6 @@ export class MainView extends LitElement {
             align-items: center;
             justify-content: center;
             gap: var(--space-sm);
-        }
-
-        .start-button canvas.btn-aurora {
-            position: absolute;
-            inset: 0;
-            width: 100%;
-            height: 100%;
-            z-index: 0;
-        }
-
-        .start-button canvas.btn-dither {
-            position: absolute;
-            inset: 0;
-            width: 100%;
-            height: 100%;
-            z-index: 1;
-            opacity: 0.1;
-            mix-blend-mode: overlay;
-            pointer-events: none;
-            image-rendering: pixelated;
         }
 
         .start-button .btn-label {
@@ -488,12 +416,11 @@ export class MainView extends LitElement {
         whisperDownloading: { type: Boolean },
         // Internal state
         _mode: { state: true },
-        _token: { state: true },
         _geminiKey: { state: true },
         _groqKey: { state: true },
         _openaiKey: { state: true },
-        _tokenError: { state: true },
         _keyError: { state: true },
+        _errorMessage: { state: true },
         // Local AI state
         _ollamaHost: { state: true },
         _ollamaModel: { state: true },
@@ -511,21 +438,15 @@ export class MainView extends LitElement {
         this.whisperDownloading = false;
 
         this._mode = 'byok';
-        this._token = '';
         this._geminiKey = '';
         this._groqKey = '';
         this._openaiKey = '';
-        this._tokenError = false;
         this._keyError = false;
+        this._errorMessage = '';
         this._showLocalHelp = false;
         this._ollamaHost = 'http://127.0.0.1:11434';
         this._ollamaModel = 'llama3.1';
         this._whisperModel = 'Xenova/whisper-small';
-
-        this._animId = null;
-        this._time = 0;
-        this._mouseX = -1;
-        this._mouseY = -1;
 
         this.boundKeydownHandler = this._handleKeydown.bind(this);
         this._loadFromStorage();
@@ -546,7 +467,6 @@ export class MainView extends LitElement {
             }
 
             // Load keys
-            this._token = creds.cloudToken || '';
             this._geminiKey = await cheatingDaddy.storage.getApiKey().catch(() => '') || '';
             this._groqKey = await cheatingDaddy.storage.getGroqApiKey().catch(() => '') || '';
             this._openaiKey = creds.openaiKey || '';
@@ -570,109 +490,6 @@ export class MainView extends LitElement {
     disconnectedCallback() {
         super.disconnectedCallback();
         document.removeEventListener('keydown', this.boundKeydownHandler);
-        if (this._animId) cancelAnimationFrame(this._animId);
-    }
-
-    updated(changedProperties) {
-        super.updated(changedProperties);
-        if (changedProperties.has('_mode')) {
-            // Stop old animation when switching modes
-            if (this._animId) {
-                cancelAnimationFrame(this._animId);
-                this._animId = null;
-            }
-        }
-    }
-
-    _initButtonAurora() {
-        const btn = this.shadowRoot.querySelector('.start-button');
-        const aurora = this.shadowRoot.querySelector('canvas.btn-aurora');
-        const dither = this.shadowRoot.querySelector('canvas.btn-dither');
-        if (!aurora || !dither || !btn) return;
-
-        // Mouse tracking
-        this._mouseX = -1;
-        this._mouseY = -1;
-        btn.addEventListener('mousemove', (e) => {
-            const rect = btn.getBoundingClientRect();
-            this._mouseX = (e.clientX - rect.left) / rect.width;
-            this._mouseY = (e.clientY - rect.top) / rect.height;
-        });
-        btn.addEventListener('mouseleave', () => {
-            this._mouseX = -1;
-            this._mouseY = -1;
-        });
-
-        // Dither
-        const blockSize = 8;
-        const cols = Math.ceil(aurora.offsetWidth / blockSize);
-        const rows = Math.ceil(aurora.offsetHeight / blockSize);
-        dither.width = cols;
-        dither.height = rows;
-        const dCtx = dither.getContext('2d');
-        const img = dCtx.createImageData(cols, rows);
-        for (let i = 0; i < img.data.length; i += 4) {
-            const v = Math.random() > 0.5 ? 255 : 0;
-            img.data[i] = v; img.data[i + 1] = v; img.data[i + 2] = v; img.data[i + 3] = 255;
-        }
-        dCtx.putImageData(img, 0, 0);
-
-        // Aurora
-        const ctx = aurora.getContext('2d');
-        const scale = 0.4;
-        aurora.width = Math.floor(aurora.offsetWidth * scale);
-        aurora.height = Math.floor(aurora.offsetHeight * scale);
-
-        const blobs = [
-            { color: [120, 160, 230], x: 0.1, y: 0.3, vx: 0.25, vy: 0.2, phase: 0 },
-            { color: [150, 120, 220], x: 0.8, y: 0.5, vx: -0.2, vy: 0.25, phase: 1.5 },
-            { color: [200, 140, 210], x: 0.5, y: 0.6, vx: 0.18, vy: -0.22, phase: 3.0 },
-            { color: [100, 190, 190], x: 0.3, y: 0.7, vx: 0.3, vy: 0.15, phase: 4.5 },
-            { color: [220, 170, 130], x: 0.7, y: 0.4, vx: -0.22, vy: -0.25, phase: 6.0 },
-        ];
-
-        const draw = () => {
-            this._time += 0.008;
-            const w = aurora.width;
-            const h = aurora.height;
-            const maxDim = Math.max(w, h);
-
-            ctx.fillStyle = '#f0f0f0';
-            ctx.fillRect(0, 0, w, h);
-
-            const hovering = this._mouseX >= 0;
-
-            for (const blob of blobs) {
-                const t = this._time;
-                const cx = (blob.x + Math.sin(t * blob.vx + blob.phase) * 0.4) * w;
-                const cy = (blob.y + Math.cos(t * blob.vy + blob.phase * 0.7) * 0.4) * h;
-                const r = maxDim * 0.45;
-
-                let boost = 1;
-                if (hovering) {
-                    const dx = cx / w - this._mouseX;
-                    const dy = cy / h - this._mouseY;
-                    const dist = Math.sqrt(dx * dx + dy * dy);
-                    boost = 1 + 2.5 * Math.max(0, 1 - dist / 0.6);
-                }
-
-                const a0 = Math.min(1, 0.18 * boost);
-                const a1 = Math.min(1, 0.08 * boost);
-                const a2 = Math.min(1, 0.02 * boost);
-
-                const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
-                grad.addColorStop(0, `rgba(${blob.color[0]}, ${blob.color[1]}, ${blob.color[2]}, ${a0})`);
-                grad.addColorStop(0.3, `rgba(${blob.color[0]}, ${blob.color[1]}, ${blob.color[2]}, ${a1})`);
-                grad.addColorStop(0.6, `rgba(${blob.color[0]}, ${blob.color[1]}, ${blob.color[2]}, ${a2})`);
-                grad.addColorStop(1, `rgba(${blob.color[0]}, ${blob.color[1]}, ${blob.color[2]}, 0)`);
-                ctx.fillStyle = grad;
-                ctx.fillRect(0, 0, w, h);
-            }
-
-            this._animId = requestAnimationFrame(draw);
-        };
-
-        draw();
     }
 
     _handleKeydown(e) {
@@ -687,37 +504,30 @@ export class MainView extends LitElement {
 
     async _saveMode(mode) {
         this._mode = mode;
-        this._tokenError = false;
         this._keyError = false;
+        this._errorMessage = '';
         await cheatingDaddy.storage.updatePreference('providerMode', mode);
-        this.requestUpdate();
-    }
-
-    async _saveToken(val) {
-        this._token = val;
-        this._tokenError = false;
-        try {
-            const creds = await cheatingDaddy.storage.getCredentials().catch(() => ({}));
-            await cheatingDaddy.storage.setCredentials({ ...creds, cloudToken: val });
-        } catch (e) { }
         this.requestUpdate();
     }
 
     async _saveGeminiKey(val) {
         this._geminiKey = val;
         this._keyError = false;
+        this._errorMessage = '';
         await cheatingDaddy.storage.setApiKey(val);
         this.requestUpdate();
     }
 
     async _saveGroqKey(val) {
         this._groqKey = val;
+        this._errorMessage = '';
         await cheatingDaddy.storage.setGroqApiKey(val);
         this.requestUpdate();
     }
 
     async _saveOpenaiKey(val) {
         this._openaiKey = val;
+        this._errorMessage = '';
         try {
             const creds = await cheatingDaddy.storage.getCredentials().catch(() => ({}));
             await cheatingDaddy.storage.setCredentials({ ...creds, openaiKey: val });
@@ -768,11 +578,11 @@ export class MainView extends LitElement {
         this.onStart();
     }
 
-    triggerApiKeyError() {
+    triggerApiKeyError(message) {
         this._keyError = this._mode !== 'local';
+        this._errorMessage = typeof message === 'string' && message ? message : 'Could not start the session. Check your API key and connection, then try again.';
         this.requestUpdate();
         setTimeout(() => {
-            this._tokenError = false;
             this._keyError = false;
             this.requestUpdate();
         }, 2000);
@@ -792,13 +602,12 @@ export class MainView extends LitElement {
                 class="start-button ${this.isInitializing ? 'disabled' : ''}"
                 @click=${() => this._handleStart()}
             >
-                <canvas class="btn-aurora"></canvas>
-                <canvas class="btn-dither"></canvas>
                 <span class="btn-label">
                     Start Session
                     <span class="shortcut-hint">${isMac ? cmdIcon : ctrlIcon}${enterIcon}</span>
                 </span>
             </button>
+            ${this._errorMessage ? html`<div class="form-error" role="alert">${this._errorMessage}</div>` : ''}
         `;
     }
 
@@ -812,11 +621,7 @@ export class MainView extends LitElement {
         `;
     }
 
-    // ── Cloud mode ──
-    // Cloud UI intentionally disabled. Backend cloud wiring is still present in
-    // the codebase, but the renderer no longer exposes this setup path.
-
-    // ── BYOK mode ──
+    // ── BYOK mode (cloud mode has been removed) ──
 
     _renderByokMode() {
         return html`
@@ -849,8 +654,6 @@ export class MainView extends LitElement {
 
             ${this._renderStartButton()}
             ${this._renderDivider()}
-
-            <!-- Cloud promo intentionally removed from the active UI. -->
 
             <div class="mode-links">
                 <button class="mode-link" @click=${() => this._saveMode('local')}>Use local AI</button>
@@ -903,8 +706,6 @@ export class MainView extends LitElement {
 
             ${this._renderStartButton()}
             ${this._renderDivider()}
-
-            <!-- Cloud promo intentionally removed from the active UI. -->
 
             <div class="mode-links">
                 <button class="mode-link" @click=${() => this._saveMode('byok')}>Use own API keys</button>

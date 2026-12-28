@@ -173,43 +173,6 @@ export class CheatingDaddyApp extends LitElement {
             -webkit-app-region: no-drag;
         }
 
-        .update-btn {
-            display: flex;
-            align-items: center;
-            gap: var(--space-sm);
-            width: 100%;
-            padding: var(--space-sm) var(--space-md);
-            border-radius: var(--radius-md);
-            border: 1px solid rgba(239, 68, 68, 0.2);
-            background: rgba(239, 68, 68, 0.08);
-            color: var(--danger);
-            font-size: var(--font-size-sm);
-            font-weight: var(--font-weight-medium);
-            cursor: pointer;
-            text-align: left;
-            transition: background var(--transition), border-color var(--transition);
-            animation: update-wobble 5s ease-in-out infinite;
-        }
-
-        .update-btn:hover {
-            background: rgba(239, 68, 68, 0.14);
-            border-color: rgba(239, 68, 68, 0.35);
-        }
-
-        @keyframes update-wobble {
-            0%, 90%, 100% { transform: rotate(0deg); }
-            92% { transform: rotate(-2deg); }
-            94% { transform: rotate(2deg); }
-            96% { transform: rotate(-1.5deg); }
-            98% { transform: rotate(1.5deg); }
-        }
-
-        .update-btn svg {
-            width: 20px;
-            height: 20px;
-            flex-shrink: 0;
-        }
-
         .version-text {
             font-size: var(--font-size-xs);
             color: var(--text-muted);
@@ -361,7 +324,6 @@ export class CheatingDaddyApp extends LitElement {
         _awaitingNewResponse: { state: true },
         shouldAnimateResponse: { type: Boolean },
         _storageLoaded: { state: true },
-        _updateAvailable: { state: true },
         _whisperDownloading: { state: true },
     };
 
@@ -386,34 +348,20 @@ export class CheatingDaddyApp extends LitElement {
         this.shouldAnimateResponse = false;
         this._storageLoaded = false;
         this._timerInterval = null;
-        this._updateAvailable = false;
         this._whisperDownloading = false;
         this._localVersion = '';
+        this._starting = false;
 
         this._loadFromStorage();
-        this._checkForUpdates();
+        this._loadVersion();
     }
 
-    async _checkForUpdates() {
+    async _loadVersion() {
         try {
             this._localVersion = await cheatingDaddy.getVersion();
             this.requestUpdate();
-
-            const res = await fetch('https://raw.githubusercontent.com/sohzm/cheating-daddy/refs/heads/master/package.json');
-            if (!res.ok) return;
-            const remote = await res.json();
-            const remoteVersion = remote.version;
-
-            const toNum = v => v.split('.').map(Number);
-            const [rMaj, rMin, rPatch] = toNum(remoteVersion);
-            const [lMaj, lMin, lPatch] = toNum(this._localVersion);
-
-            if (rMaj > lMaj || (rMaj === lMaj && rMin > lMin) || (rMaj === lMaj && rMin === lMin && rPatch > lPatch)) {
-                this._updateAvailable = true;
-                this.requestUpdate();
-            }
         } catch (e) {
-            // silently ignore
+            // Version display is non-critical
         }
     }
 
@@ -558,57 +506,69 @@ export class CheatingDaddyApp extends LitElement {
 
     // ── Session start ──
 
-    async handleStart() {
-        const prefs = await cheatingDaddy.storage.getPreferences();
-        const providerMode = prefs.providerMode === 'cloud' ? 'byok' : (prefs.providerMode || 'byok');
-
-        if (providerMode === 'cloud') {
-            const creds = await cheatingDaddy.storage.getCredentials();
-            if (!creds.cloudToken || creds.cloudToken.trim() === '') {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
-                return;
-            }
-
-            const success = await cheatingDaddy.initializeCloud(this.selectedProfile);
-            if (!success) {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
-                return;
-            }
-        } else if (providerMode === 'local') {
-            const success = await cheatingDaddy.initializeLocal(this.selectedProfile);
-            if (!success) {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
-                return;
-            }
-        } else {
-            const apiKey = await cheatingDaddy.storage.getApiKey();
-            if (!apiKey || apiKey === '') {
-                const mainView = this.shadowRoot.querySelector('main-view');
-                if (mainView && mainView.triggerApiKeyError) {
-                    mainView.triggerApiKeyError();
-                }
-                return;
-            }
-
-            await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage);
+    _showStartError(message) {
+        const mainView = this.shadowRoot && this.shadowRoot.querySelector('main-view');
+        if (mainView && typeof mainView.triggerApiKeyError === 'function') {
+            mainView.triggerApiKeyError(message);
         }
+        this.setStatus(message);
+    }
 
-        cheatingDaddy.startCapture(this.selectedScreenshotInterval, this.selectedImageQuality);
-        this.responses = [];
-        this.currentResponseIndex = -1;
-        this.startTime = Date.now();
-        this.sessionActive = true;
-        this.currentView = 'assistant';
-        this._startTimer();
+    async handleStart() {
+        // Guard against double clicks / repeated Enter presses while a start is already in flight.
+        if (this._starting || this.sessionActive) return;
+        this._starting = true;
+
+        let sessionOpened = false;
+        try {
+            const prefs = await cheatingDaddy.storage.getPreferences();
+            const providerMode = prefs.providerMode === 'local' ? 'local' : 'byok';
+            let started = false;
+
+            if (providerMode === 'local') {
+                started = await cheatingDaddy.initializeLocal(this.selectedProfile);
+            } else {
+                const apiKey = await cheatingDaddy.storage.getApiKey();
+                if (!apiKey || apiKey.trim() === '') {
+                    this._showStartError('Enter your Gemini API key before starting.');
+                    return;
+                }
+                // initializeGemini resolves to true only when the Live session actually connected.
+                started = await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage);
+            }
+
+            if (!started) {
+                this._showStartError('Could not connect. Check your API key and network connection, then try again.');
+                return;
+            }
+            sessionOpened = true;
+
+            const captureStarted = await cheatingDaddy.startCapture(this.selectedScreenshotInterval, this.selectedImageQuality);
+            if (!captureStarted) {
+                this._showStartError('Could not start screen or audio capture. Check system permissions, then try again.');
+                // Do not leave a live session running in the background without capture.
+                if (sessionOpened && window.electronAPI && typeof window.electronAPI.closeSession === 'function') {
+                    try {
+                        await window.electronAPI.closeSession();
+                    } catch (closeError) {
+                        console.error('Error closing session after capture failure:', closeError);
+                    }
+                }
+                return;
+            }
+
+            this.responses = [];
+            this.currentResponseIndex = -1;
+            this.startTime = Date.now();
+            this.sessionActive = true;
+            this.currentView = 'assistant';
+            this._startTimer();
+        } catch (error) {
+            console.error('Error starting session:', error);
+            this._showStartError('Could not start the session: ' + (error && error.message ? error.message : 'Unknown error'));
+        } finally {
+            this._starting = false;
+        }
     }
 
     async handleAPIKeyHelp() {
@@ -797,14 +757,7 @@ export class CheatingDaddyApp extends LitElement {
                     `)}
                 </nav>
                 <div class="sidebar-footer">
-                    ${this._updateAvailable ? html`
-                        <button class="update-btn" @click=${() => this.handleExternalLinkClick('https://cheatingdaddy.com/download')}>
-                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2M7 11l5 5l5-5m-5-7v12" /></svg>
-                            Update available
-                        </button>
-                    ` : html`
-                        <div class="version-text">v${this._localVersion}</div>
-                    `}
+                    <div class="version-text">${this._localVersion ? `v${this._localVersion}` : ''}</div>
                 </div>
             </div>
         `;

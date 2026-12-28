@@ -10,12 +10,28 @@
  * Run:  env -u ELECTRON_RUN_AS_NODE npx electron test_short_fragment_guard.js
  */
 
-const { app, BrowserWindow } = require('electron');
+// Deterministic mocked Electron test: run via `npm run test:electron`.
+// Isolate all user data/keys in a throwaway temp home so real config is never touched.
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'meetpilot-electron-test-'));
+process.env.USERPROFILE = tmpHome;
+process.env.HOME = tmpHome;
+process.env.APPDATA = tmpHome;
+
+const { app, BrowserWindow } = require('electron');
+app.setPath('userData', path.join(tmpHome, 'userData'));
 
 app.whenReady().then(async () => {
     const win = new BrowserWindow({ show: false, webPreferences: { nodeIntegration: false, contextIsolation: true } });
     win.webContents.send = () => { }; // no renderer under test
+
+    // Dummy Groq key in the isolated temp home so the mocked fetch path is exercised
+    // without touching real credentials.
+    const storage = require('./src/storage');
+    storage.setGroqApiKey('test-groq-key');
 
     const gemini = require('./src/utils/gemini');
     const { getTelemetry } = require('./src/utils/telemetry');
@@ -156,7 +172,9 @@ app.whenReady().then(async () => {
     global.fetch = originalFetch;
     console.log(`\n=== ${failed === 0 ? 'ALL TESTS PASSED' : failed + ' TEST(S) FAILED'} ===`);
     results.summary = { failed, total: Object.keys(results.tests).length };
-    fs.writeFileSync('./phase3b4a_guard_test_results.json', JSON.stringify(results, null, 2));
-    console.log('Saved phase3b4a_guard_test_results.json');
+    const resultsDir = path.join(__dirname, 'test-results');
+    fs.mkdirSync(resultsDir, { recursive: true });
+    fs.writeFileSync(path.join(resultsDir, 'phase3b4a_guard_test_results.json'), JSON.stringify(results, null, 2));
+    console.log('Saved test-results/phase3b4a_guard_test_results.json');
     app.exit(failed === 0 ? 0 : 1);
 });
